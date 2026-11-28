@@ -212,7 +212,6 @@ Once signaling is `ENCRYPTED`, the selected [transport](/api/transport) negotiat
 ```
 
 The host creates the [WebRTC](/api/transport/webrtc) data channel and sends the `offer`; the client answers; both sides trickle ICE `candidate` messages until the channel opens.
-The host drops an `answer` that does not name its current `offer`, so a late answer to an earlier offer cannot end the negotiation.
 From that point all application traffic flows over the direct transport using the session envelope:
 
 ```json

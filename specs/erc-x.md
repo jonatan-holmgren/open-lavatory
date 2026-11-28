@@ -211,8 +211,6 @@ Its `payload` is one of:
 ```
 
 The advertising peer sends the `offer` with its available transports, the joining peer replies with a decisive `answer`.
-The `messageId` of an `answer` is the `messageId` of the `request` that carried the `offer` it answers.
-The advertising peer MUST drop an `answer` whose `messageId` is missing or is not the `messageId` of its current `offer`.
 
 When a protocol has negotiated a transport, both peers send `candidate` messages as they discover them.
 
@@ -285,7 +283,6 @@ The joining peer sends `capabilities` at a 2 second interval until acknowledgeme
 A resuming peer ignores a `capabilities` whose `timestamp` is more than 60 seconds older than its own clock.
 The advertising peer answers with `capabilities`, and both peers collect their offer info.
 Both peers share `offer`s and `answer` until a new transport is in place or a timeout is reached.
-A repeated `offer` keeps its `messageId`, so an `answer` to it stays valid; a new `offer` replaces the current one.
 Once a new transport is opened any late-arriving or remaining `capabilities`, `offer`, or `answer` requests are discarded.
 
 Requests that were open during transport failure fail locally and are not re-sent after resumed transport.
