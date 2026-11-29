@@ -1,3 +1,4 @@
+import { observable } from "@openlv/core";
 import { match } from "ts-pattern";
 
 import {
@@ -36,6 +37,8 @@ export const webrtc: Transport = (
     const rtcConfig: RTCConfiguration = { iceServers };
     let connection: RTCPeerConnection | undefined;
     let channel: RTCDataChannel | undefined;
+    const [pendingOffer, setPendingOffer] = observable<string | undefined>(undefined);
+    let sentAnswer: { message: TransportMessage; requestId: string; } | undefined;
     // Candidates can arrive over signaling before the offer/answer has been
     // applied; addIceCandidate would reject, so they are buffered until a
     // remote description exists.
@@ -101,6 +104,7 @@ export const webrtc: Transport = (
     };
     const onDataChannelOpen = () => {
       log("onDataChannelOpen");
+      setPendingOffer(undefined);
       emitter.emit("connected");
     };
     const onDataChannelMessage = (event: MessageEvent<string>) => {
@@ -112,16 +116,22 @@ export const webrtc: Transport = (
     const onNegotiationNeeded = async () => {
       log("onNegotiationNeeded");
 
-      if (isHost && connection) {
-        await connection.setLocalDescription();
+      const rtc = connection;
 
-        if (connection.localDescription) {
-          emitter.emit("negotiate", {
-            type: "offer",
-            payload: JSON.stringify(connection.localDescription),
-          });
-        }
-      }
+      if (!isHost || !rtc) return;
+
+      await rtc.setLocalDescription();
+
+      if (connection !== rtc || !rtc.localDescription) return;
+
+      const messageId = crypto.randomUUID();
+
+      setPendingOffer(messageId);
+      emitter.emit(
+        "negotiate",
+        { type: "offer", payload: JSON.stringify(rtc.localDescription) },
+        { messageId, repeatUntil: pendingOffer.until(current => current !== messageId) },
+      );
     };
 
     const hookChannel = (channel: RTCDataChannel) => {
@@ -130,39 +140,67 @@ export const webrtc: Transport = (
       channel.addEventListener("close", onDataChannelClose);
     };
 
-    const handle = async (message: TransportMessage): Promise<void> => {
+    const handle = async (message: TransportMessage, requestId?: string): Promise<void> => {
       log("webrtc handle", message.type);
 
-      if (!connection) throw new Error("Connection not found");
+      const rtc = connection;
+
+      if (!rtc) throw new Error("Connection not found");
 
       return match(message)
         .with({ type: "offer" }, async ({ payload, messageId }) => {
+          const offerId = requestId ?? messageId;
+
+          if (offerId !== undefined && sentAnswer?.message.messageId === offerId) {
+            emitter.emit("negotiate", sentAnswer.message, { messageId: sentAnswer.requestId });
+
+            return;
+          }
+
           const offer = JSON.parse(payload) as RTCSessionDescriptionInit;
 
-          await connection!.setRemoteDescription(
+          await rtc.setRemoteDescription(
             new RTCSessionDescription(offer),
           );
           await flushPendingCandidates();
 
-          const answer = await connection!.createAnswer();
+          const answer = await rtc.createAnswer();
 
-          await connection!.setLocalDescription(answer);
-          emitter.emit("negotiate", { type: "answer", messageId, payload: JSON.stringify(answer) });
+          await rtc.setLocalDescription(answer);
+
+          if (connection !== rtc) return;
+
+          const response = { type: "answer", messageId: offerId, payload: JSON.stringify(answer) };
+          const answerId = crypto.randomUUID();
+
+          sentAnswer = { message: response, requestId: answerId };
+          emitter.emit("negotiate", response, { messageId: answerId });
         })
-        .with({ type: "answer" }, async ({ payload }) => {
+        .with({ type: "answer" }, async ({ payload, messageId }) => {
+          const offerId = pendingOffer.get();
+
+          if (!offerId) return;
+
+          // Direct transport callers can relay messages without signaling envelopes.
+          if (messageId !== offerId && (requestId !== undefined || messageId !== undefined)) {
+            return log("dropping an answer to another offer");
+          }
+
           const answer = JSON.parse(payload) as RTCSessionDescriptionInit;
 
-          await connection!.setRemoteDescription(
+          await rtc.setRemoteDescription(
             new RTCSessionDescription(answer),
           );
           await flushPendingCandidates();
+
+          if (pendingOffer.get() === offerId) setPendingOffer(undefined);
         })
         .with({ type: "candidate" }, async ({ payload }) => {
           if (!payload) return;
 
           const candidate = JSON.parse(payload) as RTCIceCandidateInit;
 
-          if (!connection!.remoteDescription) {
+          if (!rtc.remoteDescription) {
             log("buffering remote ICE candidate until remote description is set");
             pendingCandidates.push(candidate);
 
@@ -170,7 +208,7 @@ export const webrtc: Transport = (
           }
 
           log("applying remote ICE candidate");
-          await connection!.addIceCandidate(new RTCIceCandidate(candidate));
+          await rtc.addIceCandidate(new RTCIceCandidate(candidate));
         })
         .otherwise(() => {
           log("received unknown transport message type", message);
@@ -202,6 +240,8 @@ export const webrtc: Transport = (
     const teardown = async () => {
       log("webrtc teardown");
       pendingCandidates = [];
+      setPendingOffer(undefined);
+      sentAnswer = undefined;
 
       if (channel) {
         // Detach the close listener first: a deliberate teardown must not

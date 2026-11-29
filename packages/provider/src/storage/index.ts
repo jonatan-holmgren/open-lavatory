@@ -5,7 +5,7 @@ import {
   observable,
   type SessionConnectionParameters,
 } from "@openlv/core";
-import { fromBase64, generateKeyPair, toBase64 } from "@openlv/core/encryption";
+import { fromBase64, isValidPeerKeyPair, toBase64 } from "@openlv/core/encryption";
 import * as z from "zod/mini";
 
 import { DEFAULT_SETTINGS } from "./default.js";
@@ -26,13 +26,12 @@ const iceServer = z.object({
 const webrtcConfig = z.object({ iceServers: z.optional(z.array(iceServer)) });
 
 const sessionURI = z.pipe(z.string(), z.transform(decodeConnectionURL));
-const sessionKeys = z.object({ publicKey: sessionKey, secretKey: sessionKey })
-  .check(z.refine(({ publicKey, secretKey }) => generateKeyPair(secretKey).publicKey.every((byte, index) => byte === publicKey[index])));
+const sessionKeys = z.object({ publicKey: sessionKey, secretKey: sessionKey });
 // The provider connects with WebRTC only
 const transport = z.object({ p: z.literal("wrtc"), s: z.optional(webrtcConfig) });
 
 const sessionFields = z.object({ sessionURI, sessionKeys, peerKey: sessionKey, transport, revision: z.literal(1) })
-  .check(z.refine(({ sessionKeys, peerKey }) => peerKey.some((byte, index) => byte !== sessionKeys.publicKey[index])));
+  .check(z.refine(({ sessionKeys, peerKey }) => isValidPeerKeyPair(sessionKeys, peerKey)));
 
 const sessionRecord = z.pipe(sessionFields, z.transform(({ sessionURI, sessionKeys, peerKey, transport }): SessionConnectionParameters => ({
   ...sessionURI,
@@ -51,6 +50,7 @@ export type {
 
 export type ProviderStorageParameters = {
   storage?: Storage;
+  defaultAutoReconnect?: boolean;
 };
 
 const createPassthrough = () => {
@@ -84,11 +84,12 @@ export type ProviderStorageR = {
 
 export const createProviderStorage = ({
   storage,
+  defaultAutoReconnect = DEFAULT_SETTINGS.autoReconnect,
 }: ProviderStorageParameters): ProviderStorageR => {
   const io = storage ?? getStorage() ?? createPassthrough();
   const initialSettings = io.getItem(DEFAULT_STORAGE_KEY);
   const [settings, setSettings] = observable<ProviderStorage>(
-    initialSettings ? parseProviderStorage(initialSettings) : DEFAULT_SETTINGS,
+    initialSettings ? parseProviderStorage(initialSettings) : { ...DEFAULT_SETTINGS, autoReconnect: defaultAutoReconnect },
   );
 
   const setSessionRecord = (parameters: SessionConnectionParameters | undefined) => {

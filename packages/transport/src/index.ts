@@ -29,8 +29,15 @@ export type TLayerEventMap = {
 export type TransportLayerParameters = {
   isHost: boolean;
   cipher: Cipher;
-  subsend: (message: TransportMessage) => Promise<void>;
+  subsend: (message: TransportMessage, options?: NegotiationSendOptions) => Promise<void>;
   onmessage: (message: object) => void;
+};
+
+export type NegotiationSendOptions = {
+  /** ID of the enclosing signaling request. */
+  messageId?: string;
+  /** Resend until this promise settles or the link attempt ends. */
+  repeatUntil?: Promise<unknown>;
 };
 
 /**
@@ -41,7 +48,7 @@ export type TransportLayerParameters = {
 export type TransportMessage = {
   type: string;
   payload: string;
-  // The `messageId` of the offer request: the session sets it on an offer, and the transport copies it to that offer's answer
+  // Transport-specific correlation data in the payload.
   messageId?: string;
 };
 export type TransportLayer = {
@@ -49,7 +56,7 @@ export type TransportLayer = {
   setup: () => Promise<void>;
   teardown: () => Promise<void>;
   send: (message: object) => Promise<void>;
-  handle: (message: TransportMessage) => Promise<void>;
+  handle: (message: TransportMessage, requestId?: string) => Promise<void>;
   emitter: EventEmitter<TLayerEventMap>;
   status: Observable<Status>;
 };
@@ -76,9 +83,9 @@ export const createTransportBase = (
 
     const [status, setStatus] = observable<Status>(Status.STANDBY);
 
-    internalEmitter.on("negotiate", async (message) => {
+    internalEmitter.on("negotiate", async (message, options) => {
       try {
-        await subsend(message);
+        await subsend(message, options);
       }
       catch (error) {
         log("failed to relay negotiation message", error);

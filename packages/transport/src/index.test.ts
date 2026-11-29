@@ -2,20 +2,25 @@ import { createPeerCipher, generateKeyPair } from "@openlv/core/encryption";
 import { EventEmitter } from "eventemitter3";
 import { describe, expect, it } from "vitest";
 
-import { Status } from "./index.js";
+import { Status, type TransportMessage } from "./index.js";
 import { webrtc } from "./webrtc/index.js";
+
+type RelayEvents = {
+  signal: (message: TransportMessage, requestId?: string) => void;
+  message: (message: object) => void;
+};
 
 describe("Transport", () => {
   it("should be able to create a transport", async () => {
     const keyPair = generateKeyPair();
     const cipher = await createPeerCipher(keyPair, keyPair.publicKey);
-    const signalA = new EventEmitter<{ signal: string; message: object; }>();
-    const signalB = new EventEmitter<{ signal: string; message: object; }>();
+    const signalA = new EventEmitter<RelayEvents>();
+    const signalB = new EventEmitter<RelayEvents>();
 
     const transportA = webrtc().create({
       cipher,
-      subsend: async (m) => {
-        signalA.emit("signal", m);
+      subsend: async (message, options) => {
+        signalA.emit("signal", message, options?.messageId);
       },
       isHost: true,
       onmessage: (m) => {
@@ -24,8 +29,8 @@ describe("Transport", () => {
     });
     const transportB = webrtc().create({
       cipher,
-      subsend: async (m) => {
-        signalB.emit("signal", m);
+      subsend: async (message, options) => {
+        signalB.emit("signal", message, options?.messageId);
       },
       isHost: false,
       onmessage: (m) => {
@@ -33,13 +38,13 @@ describe("Transport", () => {
       },
     });
 
-    signalA.on("signal", (m) => {
-      console.log("messageA", m);
-      transportB.handle(m);
+    signalA.on("signal", (message, requestId) => {
+      console.log("messageA", message);
+      void transportB.handle(message, requestId);
     });
-    signalB.on("signal", (m) => {
-      console.log("messageB", m);
-      transportA.handle(m);
+    signalB.on("signal", (message, requestId) => {
+      console.log("messageB", message);
+      void transportA.handle(message, requestId);
     });
 
     console.log("test: setup");

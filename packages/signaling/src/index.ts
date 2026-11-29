@@ -1,4 +1,4 @@
-import { createScope, make, type Observable, observable } from "@openlv/core";
+import { createScope, make, type Observable, observable, type Scope } from "@openlv/core";
 import type { AcceptedPeer, Cipher, KeyPair, PublicKey } from "@openlv/core/encryption";
 import {
   acceptPeer,
@@ -106,6 +106,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
   const [peerCapabilities, setPeerCapabilities] = observable<PeerCapabilities | undefined>(undefined);
   const [isTornDown, setTornDown] = observable(false);
   let isResuming = hooks.resume !== undefined;
+  let resumeRetry: Scope | undefined;
 
   const emitter = new EventEmitter<SignalEventMap>();
   const scope = createScope();
@@ -143,9 +144,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     step.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(prefix, message));
   };
 
-  const repeatUntil = async (prefix: SignalingPrefix, message: SignalMessage, done: Promise<unknown>) => {
-    const repeat = scope.child();
-
+  const repeatUntil = async (prefix: SignalingPrefix, message: SignalMessage, done: Promise<unknown>, repeat = scope.child()) => {
     repeat.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(prefix, message));
     await Promise.allSettled([done]);
     await repeat.close();
@@ -231,6 +230,8 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
             return;
           }
 
+          void resumeRetry?.close();
+          resumeRetry = undefined;
           setPeerCapabilities(peerCapabilities.get() ?? messagePayload);
 
           emitter.emit("capabilities");
@@ -280,7 +281,10 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
   const resume = (ended: Promise<unknown>) => {
     isResuming = true;
 
-    if (!isHost) void repeatUntil(XR_PREFIX, capabilitiesMessage(), ended);
+    if (isHost) return;
+
+    resumeRetry = scope.child();
+    void repeatUntil(XR_PREFIX, capabilitiesMessage(), ended, resumeRetry);
   };
 
   const setup = async () => {

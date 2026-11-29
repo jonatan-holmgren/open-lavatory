@@ -45,7 +45,7 @@ export type OpenLVProviderConfig = {
     p?: TransportProtocol;
     s?: Record<TransportProtocol, WebRTCConfig>;
   };
-  /** Save the pairing so the connector can restore it when the page loads. */
+  /** Default for Auto reconnect. A saved user setting takes precedence. */
   resume?: boolean;
 };
 
@@ -93,7 +93,7 @@ export const createProvider = (
 ): OpenLVProvider => {
   const { openModal, config, storage } = parameters;
 
-  const store = createProviderStorage({ storage });
+  const store = createProviderStorage({ storage, defaultAutoReconnect: config?.resume });
   const [session, setSession] = observable<Session | undefined>(undefined);
   const [status, setStatus] = observable<ProviderStatus>(ProviderStatus.STANDBY);
   const [error, setError] = observable<string | undefined>(undefined);
@@ -158,6 +158,13 @@ export const createProvider = (
     if (sessionId !== undefined && store.getSessionRecord()?.sessionId === sessionId) store.setSessionRecord(undefined);
   };
 
+  const activeSessionId = () => {
+    const pending = starting.get();
+
+    return session.get()?.getHandshakeParameters().sessionId
+      ?? (pending && "peerKey" in pending ? pending.sessionId : undefined);
+  };
+
   const start = async (parameters?: SessionLinkParameters): Promise<Session> => {
     const linkParameters = parameters ?? defaultLinkParameters();
 
@@ -166,9 +173,15 @@ export const createProvider = (
     }
 
     const resumed = parameters && "peerKey" in parameters ? parameters : undefined;
-    const own = { ...linkParameters };
 
+    if (resumed && starting.get()) throw new Error("Cannot resume a pairing while a session is active");
+
+    const own = { ...linkParameters };
+    const lifetime = createScope();
+
+    revokeSavedPairing(activeSessionId());
     setStarting(own);
+    setSession(undefined);
     setError(undefined);
     setStatus(ProviderStatus.CREATING);
 
@@ -180,7 +193,7 @@ export const createProvider = (
     const transportOptions = resumed
       ? resumed.transport.s
       : (iceServers.length > 0 ? { iceServers } : config?.transport?.s?.webrtc ?? {});
-    const seenSessionId = config?.resume ? store.getSessionRecord()?.sessionId : undefined;
+    const replaceableSessionId = resumed?.sessionId ?? store.getSessionRecord()?.sessionId;
     let attempt: Session | undefined;
 
     try {
@@ -199,7 +212,11 @@ export const createProvider = (
 
       attempt = next;
       void starting.until(value => value !== own)
-        .then(() => (next.status.get() === SessionStatus.DISCONNECTED ? undefined : next.close()))
+        .then(async () => {
+          await lifetime.close();
+
+          if (next.status.get() !== SessionStatus.DISCONNECTED) await next.close();
+        })
         .catch(error => log("failed to close session", error));
 
       if (starting.get() !== own) throw new Error("Session start was replaced");
@@ -231,17 +248,27 @@ export const createProvider = (
 
       if (starting.get() !== own) throw new Error("Session start was replaced");
 
-      const pairing = config?.resume ? next.getConnectionParameters() : undefined;
+      const pairing = next.getConnectionParameters();
 
       if (pairing) {
         const saved = { ...pairing, transport: { p: pairing.transport.p, s: transportOptions } };
 
-        const canSave = !resumed || seenSessionId === undefined || seenSessionId === saved.sessionId;
+        lifetime.add(store.settings.subscribe(({ autoReconnect }) => {
+          if (starting.get() !== own) return;
 
-        if (canSave && store.getSessionRecord()?.sessionId === seenSessionId) store.setSessionRecord(saved);
+          if (!autoReconnect) {
+            revokeSavedPairing(saved.sessionId);
+
+            return;
+          }
+
+          const stored = store.getSessionRecord();
+
+          if (!stored || stored.sessionId === replaceableSessionId) store.setSessionRecord(saved);
+        }));
       }
 
-      next.status.subscribe((state) => {
+      lifetime.add(next.status.subscribe((state) => {
         if (state !== SessionStatus.DISCONNECTED || starting.get() !== own) return;
 
         const reason = next.error.get();
@@ -252,7 +279,7 @@ export const createProvider = (
         setSession(undefined);
         setStatus(ProviderStatus.STANDBY);
         oxEmitter.emit("disconnect", new OxProvider.ProviderRpcError(4900, reason ?? "Session closed by peer"));
-      });
+      }));
 
       if (starting.get() !== own) throw new Error("Session start was replaced");
 
@@ -288,8 +315,8 @@ export const createProvider = (
     const closing = session.get();
     const wasActive = status.get() !== ProviderStatus.STANDBY;
 
+    revokeSavedPairing(activeSessionId());
     setStarting(undefined);
-    store.setSessionRecord(undefined);
 
     await closing?.status.until(state => state === SessionStatus.DISCONNECTED);
 
@@ -312,7 +339,10 @@ export const createProvider = (
     if (request.method === "eth_chainId" && !session.get()) return "0x1";
 
     if (request.method === "wallet_revokePermissions") {
-      const revoked = store.getSessionRecord()?.sessionId;
+      const isActive = starting.get() !== undefined;
+      const revoked = isActive ? activeSessionId() : store.getSessionRecord()?.sessionId;
+
+      if (!isActive) revokeSavedPairing(revoked);
 
       await closeSession();
 

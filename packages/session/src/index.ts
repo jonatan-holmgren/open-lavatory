@@ -28,9 +28,9 @@ import {
   Status as TransportStatus,
   type TransportLayer,
   type TransportLayerFunction,
-  type TransportMessage,
 } from "@openlv/transport";
 import { EventEmitter } from "eventemitter3";
+import { isMatching, P } from "ts-pattern";
 
 import { loadSignaling } from "./dynamic.js";
 import type { SessionEvents } from "./events.js";
@@ -171,15 +171,12 @@ export const createSession = async (
   const scope = createScope();
 
   scope.add(signal.teardown);
-
   scope.add(signal.peerCapabilities.subscribe(received => setPeerInfo(received?.info)));
 
   let transport: TransportLayer | undefined;
   let selectedTransportId = savedPairing?.transport.p;
 
   scope.closeWhen(status, value => value === SessionStatus.DISCONNECTED);
-  const [sentAnswer, setSentAnswer] = observable<{ offer: string | undefined; message: SessionMessage; } | undefined>(undefined);
-  const [currentOffer, setCurrentOffer] = observable<SessionMessageRequest | undefined>(undefined);
 
   const createTransport = (layer: TransportLayerFunction, cipher: Cipher, isCurrent: () => boolean): TransportLayer => layer.create({
     cipher,
@@ -240,21 +237,18 @@ export const createSession = async (
         messages.emit("message", message);
       }
     },
-    async subsend(message) {
+    async subsend(message, options) {
       if (!isCurrent()) return;
 
       const sessionMessage: SessionMessageRequest = {
         type: "request",
-        messageId: crypto.randomUUID(),
+        messageId: options?.messageId ?? crypto.randomUUID(),
         payload: message,
       };
 
-      if (message.type === "answer") setSentAnswer({ offer: message.messageId, message: sessionMessage });
-      else if (message.type === "offer") setCurrentOffer(sessionMessage);
+      if (!options?.repeatUntil) return await signal.send(sessionMessage);
 
-      if (message.type !== "offer") return await signal.send(sessionMessage);
-
-      await signal.repeatUntil(sessionMessage, Promise.race([currentOffer.until(offer => offer !== sessionMessage), linkEnded()]));
+      await signal.repeatUntil(sessionMessage, Promise.race([options.repeatUntil, linkEnded()]));
     },
   });
 
@@ -284,8 +278,6 @@ export const createSession = async (
   };
 
   const recover = async (transportScope: Scope) => {
-    setCurrentOffer(undefined);
-    setSentAnswer(undefined);
     beginLink();
 
     try {
@@ -367,28 +359,23 @@ export const createSession = async (
     }
   };
 
-  const onSignalMessage = async (message: object) => {
-    const sessionMessage = message as SessionMessage;
+  const onSignalMessage = async (sessionMessage: object) => {
+    if (!isSessionMessage(sessionMessage)) return;
 
     if (sessionMessage.type === "response") {
       messages.emit("message", sessionMessage);
     }
     else if (sessionMessage.type === "request") {
+      const received = sessionMessage.payload;
+
+      if (!isMatching({ type: P.string, payload: P.string, messageId: P.optional(P.string) }, received)) return;
+
       if (!transport && selectedTransportId && status.get() === SessionStatus.LINKING) await startTransport();
 
       if (!transport || status.get() !== SessionStatus.LINKING) return log("dropping negotiation message: no transport, or transport open");
 
       try {
-        const received = sessionMessage.payload as TransportMessage;
-        const negotiation = received.type === "offer" ? { ...received, messageId: sessionMessage.messageId } : received;
-        const repeatedAnswer = negotiation.type === "offer" && negotiation.messageId === sentAnswer.get()?.offer ? sentAnswer.get()?.message : undefined;
-        const answeredOffer = negotiation.type === "answer" ? currentOffer.get() : undefined;
-
-        if (negotiation.type === "answer" && (!answeredOffer || negotiation.messageId !== answeredOffer.messageId)) return log("dropping an answer to another offer");
-
-        await (repeatedAnswer ? signal.send(repeatedAnswer) : transport.handle(negotiation));
-
-        if (answeredOffer && currentOffer.get() === answeredOffer) setCurrentOffer(undefined);
+        await transport.handle(received, sessionMessage.messageId);
       }
       catch (error) {
         log("failed to handle negotiation message", error);

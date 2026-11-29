@@ -65,14 +65,18 @@ export const openlv = ({
     ) => {
       log("connect");
 
-      if (isReconnecting && config.resume) {
+      const isConnected = provider.status.get() === ProviderStatus.CONNECTED;
+
+      if (!isConnected && isReconnecting) {
+        if (!provider.storage.settings.get().autoReconnect) throw new Error("Auto reconnect is disabled");
+
         const saved = provider.storage.getSessionRecord();
 
         if (!saved) throw new Error("No saved session to resume");
 
         await provider.createSession(saved);
       }
-      else {
+      else if (!isConnected) {
         const modal = await getTriggerModal();
 
         const modalDismissed = new Promise<void>((resolve) => {
@@ -134,7 +138,7 @@ export const openlv = ({
       async isAuthorized() {
         log("isAuthorized");
 
-        if (config.resume && provider.storage.getSessionRecord()) return true;
+        if (provider.storage.settings.get().autoReconnect && provider.storage.getSessionRecord()) return true;
 
         const accounts = await getAccounts();
 

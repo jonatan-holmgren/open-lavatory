@@ -44,6 +44,22 @@ export const generateKeyPair = (secretKey: Uint8Array = x25519.utils.randomSecre
   secretKey: Uint8Array.from(secretKey),
 });
 
+export const isValidPeerKeyPair = (keyPair: KeyPair, peerKey: PublicKey): boolean => {
+  try {
+    if (equalBytes(keyPair.publicKey, peerKey)) return false;
+
+    if (!equalBytes(keyPair.publicKey, x25519.getPublicKey(keyPair.secretKey))) return false;
+
+    // The X25519 implementation rejects peer keys that produce an all-zero secret.
+    x25519.getSharedSecret(keyPair.secretKey, peerKey);
+
+    return true;
+  }
+  catch {
+    return false;
+  }
+};
+
 export const parsePublicKey = (encoded: string): PublicKey | undefined => {
   try {
     const publicKey = fromBase64(encoded);
