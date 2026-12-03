@@ -102,16 +102,14 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     hooks.peerKey && { peerKey: hooks.peerKey, cipher: await createPeerCipher(keyPair, hooks.peerKey) },
   );
   const [peerCapabilities, setPeerCapabilities] = observable<PeerCapabilities | undefined>(undefined);
-  let isTornDown = false;
   let isResuming = hooks.peerKey !== undefined;
-  let resumeRetry: Scope | undefined;
 
   const emitter = new EventEmitter<SignalEventMap>();
   const scope = createScope();
 
   scope.add(channel.teardown);
   scope.add(() => {
-    isTornDown = true;
+    setStatus(Status.STANDBY);
   });
 
   const handshake = scope.child();
@@ -125,7 +123,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
     const ciphertext = await cipher.encrypt(JSON.stringify(message));
 
-    if (isTornDown) return;
+    if (status.get() === Status.STANDBY) return;
 
     await channel.publish(composeFrame(prefix, isHost ? "c" : "h", ciphertext));
   };
@@ -222,8 +220,6 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
             return;
           }
 
-          void resumeRetry?.close();
-          resumeRetry = undefined;
           setPeerCapabilities(peerCapabilities.get() ?? messagePayload);
 
           emitter.emit("capabilities");
@@ -275,14 +271,21 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
     if (isHost) return;
 
-    resumeRetry = linking.child();
-    resumeRetry.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(XR_PREFIX, capabilitiesMessage()));
+    const retry = linking.child();
+
+    retry.listen(emitter, "capabilities", () => void retry.close());
+    retry.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(XR_PREFIX, capabilitiesMessage()));
   };
 
   const setup = async () => {
     setStatus(Status.CONNECTING);
     await channel.setup();
+
+    if (status.get() !== Status.CONNECTING) return;
+
     await channel.subscribe(onReceive);
+
+    if (status.get() !== Status.CONNECTING) return;
 
     setStatus(Status.READY);
 
