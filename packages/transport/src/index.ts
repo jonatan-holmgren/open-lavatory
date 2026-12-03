@@ -145,30 +145,30 @@ export const createTransportBase = (
 
         const response = await handleMessage(message, requestId);
 
-        if (response) {
-          cachedResponse = { ...response, messageId: id };
-          await relay(cachedResponse);
-        }
+        if (!response) return;
+
+        cachedResponse = { ...response, messageId: id };
+        return relay(cachedResponse);
       }
-      else if (type === negotiation?.response) {
-        const id = pendingRequest;
 
-        if (!id) return;
-
-        // Direct callers can relay responses without a signaling envelope.
-        if (messageId !== id && (requestId !== undefined || messageId !== undefined)) {
-          log("dropping a response to another negotiation request");
-
-          return;
-        }
-
+      if (type !== negotiation?.response) {
         await handleMessage(message, requestId);
 
-        if (pendingRequest === id) pendingRequest = undefined;
+        return;
       }
-      else {
-        await handleMessage(message, requestId);
+
+      const id = pendingRequest;
+
+      if (!id) return;
+
+      // Direct callers can relay responses without a signaling envelope.
+      if (messageId !== id && (requestId !== undefined || messageId !== undefined)) {
+        return log("dropping a response to another negotiation request");
       }
+
+      await handleMessage(message, requestId);
+
+      if (pendingRequest === id) pendingRequest = undefined;
     };
 
     const send = async (message: object) => {

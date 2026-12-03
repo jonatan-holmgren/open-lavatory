@@ -137,10 +137,6 @@ export const createSession = async (
   const [status, setStatus] = observable<SessionStatus>(SessionStatus.CREATED);
   const [lastError, setLastError] = observable<string | undefined>(undefined);
   const [peerInfo, setPeerInfo] = observable<PeerInfo | undefined>(undefined);
-  const setLastErrorIfUnset = (reason: string) => {
-    if (lastError.get() === undefined) setLastError(reason);
-  };
-
   const updateStatus = (newStatus: SessionStatus) => {
     const previous = status.get();
 
@@ -154,6 +150,11 @@ export const createSession = async (
     else if (newStatus === SessionStatus.DISCONNECTED) {
       messages.emit("ended", lastError.get() ?? "Session closed");
     }
+  };
+
+  const failLink = (reason: string) => {
+    setLastError(lastError.get() ?? reason);
+    updateStatus(SessionStatus.DISCONNECTED);
   };
 
   const signalLayer = await loadSignaling(protocol);
@@ -271,10 +272,7 @@ export const createSession = async (
     const linking = scope.child();
 
     linking.closeWhen(status, value => value === SessionStatus.CONNECTED || value === SessionStatus.DISCONNECTED);
-    linking.timeout(45_000, () => {
-      setLastErrorIfUnset("Timed out establishing the peer-to-peer connection");
-      updateStatus(SessionStatus.DISCONNECTED);
-    });
+    linking.timeout(45_000, () => failLink("Timed out establishing the peer-to-peer connection"));
 
     return linking;
   };
@@ -287,14 +285,9 @@ export const createSession = async (
 
     if (transportStatus !== TransportStatus.ERROR) return;
 
-    setLastErrorIfUnset("Peer-to-peer transport failed");
+    if (status.get() !== SessionStatus.CONNECTED) return failLink("Peer-to-peer transport failed");
 
-    if (status.get() !== SessionStatus.CONNECTED) {
-      updateStatus(SessionStatus.DISCONNECTED);
-
-      return;
-    }
-
+    setLastError(lastError.get() ?? "Peer-to-peer transport failed");
     const linking = beginLink();
 
     try {
@@ -313,12 +306,7 @@ export const createSession = async (
     const layer = selectTransportLayer();
     const peer = signal.peer.get();
 
-    if (!layer || !peer) {
-      setLastErrorIfUnset("No common transport or peer key");
-      updateStatus(SessionStatus.DISCONNECTED);
-
-      return;
-    }
+    if (!layer || !peer) return failLink("No common transport or peer key");
 
     selectedTransportId = layer.transportId;
     const transportScope = scope.child();
@@ -341,8 +329,7 @@ export const createSession = async (
       if (transport !== current) return;
 
       log("transport setup failed", error);
-      setLastErrorIfUnset(error instanceof Error ? error.message : "Transport setup failed");
-      updateStatus(SessionStatus.DISCONNECTED);
+      failLink(error instanceof Error ? error.message : "Transport setup failed");
     }
   };
 
@@ -403,8 +390,7 @@ export const createSession = async (
 
     if (signalStatus === SignalStatus.ERROR) {
       log("signaling error -- marking session disconnected");
-      setLastErrorIfUnset("Signaling failed or timed out");
-      updateStatus(SessionStatus.DISCONNECTED);
+      failLink("Signaling failed or timed out");
     }
   };
 
