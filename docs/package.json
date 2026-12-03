@@ -12,6 +12,7 @@
     "@openlv/connector": "workspace:*",
     "@openlv/core": "workspace:*",
     "@openlv/modal": "workspace:*",
+    "@openlv/provider": "workspace:*",
     "@openlv/session": "workspace:*",
     "@openlv/transport": "workspace:*",
     "@tanstack/react-query": "^5.101.4",

@@ -29,15 +29,8 @@ export type TLayerEventMap = {
 export type TransportLayerParameters = {
   isHost: boolean;
   cipher: Cipher;
-  subsend: (message: TransportMessage, options?: NegotiationSendOptions) => Promise<void>;
+  subsend: (message: TransportMessage) => Promise<void>;
   onmessage: (message: object) => void;
-};
-
-export type NegotiationSendOptions = {
-  /** ID of the enclosing signaling request. */
-  messageId?: string;
-  /** Resend until this promise settles or the link attempt ends. */
-  repeatUntil?: Promise<unknown>;
 };
 
 /**
@@ -68,13 +61,15 @@ export type TransportLayerFunction = {
 export type Transport = (config?: WebRTCConfig) => TransportLayerFunction;
 
 /**
- * Base Transport Layer implementation
+ * Base Transport Layer implementation. Transports with request/reply negotiation
+ * declare their message kinds and return the reply from their request handler.
  *
  * https://openlv.sh/api/transport
  */
 export const createTransportBase = (
   transportId: TransportProtocol,
   init: TransportLayerImplFunction,
+  negotiation?: { request: string; response: string; },
 ): TransportLayerFunction => ({
   transportId,
   create: ({ cipher, subsend, isHost, onmessage }) => {
@@ -82,17 +77,27 @@ export const createTransportBase = (
     const internalEmitter = new EventEmitter<TransportLayerBaseEventMap>();
 
     const [status, setStatus] = observable<Status>(Status.STANDBY);
+    let pendingRequest: string | undefined;
+    let cachedResponse: TransportMessage | undefined;
 
-    internalEmitter.on("negotiate", async (message, options) => {
+    const relay = async (message: TransportMessage) => {
       try {
-        await subsend(message, options);
+        await subsend(message);
       }
       catch (error) {
         log("failed to relay negotiation message", error);
       }
+    };
+
+    internalEmitter.on("negotiate", (message) => {
+      if (message.type !== negotiation?.request) return void relay(message);
+
+      pendingRequest = crypto.randomUUID();
+      void relay({ ...message, messageId: pendingRequest });
     });
     internalEmitter.on("connected", () => {
       log("onConnected");
+      pendingRequest = undefined;
       setStatus(Status.CONNECTED);
     });
     internalEmitter.on("error", (reason) => {
@@ -123,12 +128,48 @@ export const createTransportBase = (
 
     const {
       send: sendLayer,
-      handle,
+      handle: handleMessage,
       ...channel
     } = init({
       emitter: internalEmitter,
       isHost,
     });
+
+    const handle = async (message: TransportMessage, requestId?: string) => {
+      const { type, messageId } = message;
+
+      if (type === negotiation?.request) {
+        const id = requestId ?? messageId;
+
+        if (cachedResponse && id !== undefined && cachedResponse.messageId === id) return relay(cachedResponse);
+
+        const response = await handleMessage(message, requestId);
+
+        if (response) {
+          cachedResponse = { ...response, messageId: id };
+          await relay(cachedResponse);
+        }
+      }
+      else if (type === negotiation?.response) {
+        const id = pendingRequest;
+
+        if (!id) return;
+
+        // Direct callers can relay responses without a signaling envelope.
+        if (messageId !== id && (requestId !== undefined || messageId !== undefined)) {
+          log("dropping a response to another negotiation request");
+
+          return;
+        }
+
+        await handleMessage(message, requestId);
+
+        if (pendingRequest === id) pendingRequest = undefined;
+      }
+      else {
+        await handleMessage(message, requestId);
+      }
+    };
 
     const send = async (message: object) => {
       if (status.get() !== Status.CONNECTED)
@@ -146,6 +187,8 @@ export const createTransportBase = (
     };
 
     const teardown = async () => {
+      pendingRequest = undefined;
+      cachedResponse = undefined;
       await channel.teardown();
     };
 

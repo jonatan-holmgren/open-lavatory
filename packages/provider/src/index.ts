@@ -1,6 +1,5 @@
 import {
   createScope,
-  encodeConnectionURL,
   type Observable,
   observable,
   type SessionLinkParameters,
@@ -155,13 +154,17 @@ export const createProvider = (
   };
 
   const revokeSavedPairing = (sessionId: string | undefined) => {
-    if (sessionId !== undefined && store.getSessionRecord()?.sessionId === sessionId) store.setSessionRecord(undefined);
+    const settings = store.settings.get();
+
+    if (sessionId !== undefined && settings.sessions?.sessionId === sessionId) {
+      store.setSettings({ ...settings, sessions: undefined });
+    }
   };
 
   const activeSessionId = () => {
     const pending = starting.get();
 
-    return session.get()?.getHandshakeParameters().sessionId
+    return session.get()?.getParameters().sessionId
       ?? (pending && "peerKey" in pending ? pending.sessionId : undefined);
   };
 
@@ -193,8 +196,7 @@ export const createProvider = (
     const transportOptions = resumed
       ? resumed.transport.s
       : (iceServers.length > 0 ? { iceServers } : config?.transport?.s?.webrtc ?? {});
-    const replaceableSessionId = resumed?.sessionId ?? store.getSessionRecord()?.sessionId;
-    let attempt: Session | undefined;
+    const previousPairing = resumed ?? store.settings.get().sessions;
 
     try {
       if (resumed && resumed.h !== await hashPublicKey(resumed.keyPair.publicKey) && resumed.h !== await hashPublicKey(resumed.peerKey)) {
@@ -210,7 +212,6 @@ export const createProvider = (
         { info: config?.info },
       );
 
-      attempt = next;
       void starting.until(value => value !== own)
         .then(async () => {
           await lifetime.close();
@@ -224,13 +225,7 @@ export const createProvider = (
       setSession(next);
       setStatus(ProviderStatus.CONNECTING);
 
-      log("session created");
       await next.connect();
-      log("session connected");
-      const handshakeParameters = next.getHandshakeParameters();
-      const url = encodeConnectionURL(handshakeParameters);
-
-      log("session url", url);
 
       const settled = await next.status.until(
         state => state === SessionStatus.CONNECTED
@@ -241,30 +236,33 @@ export const createProvider = (
         throw new Error(next.error.get() ?? "Session failed to connect");
       }
 
-      log("session linked");
-
       const accounts = await getAccounts();
       const chainId = await walletRpc.call({ method: "eth_chainId" });
 
       if (starting.get() !== own) throw new Error("Session start was replaced");
 
-      const pairing = next.getConnectionParameters();
+      const { pairing } = next.getParameters();
 
       if (pairing) {
         const saved = { ...pairing, transport: { p: pairing.transport.p, s: transportOptions } };
+        let lastAutoReconnect: boolean | undefined;
 
-        lifetime.add(store.settings.subscribe(({ autoReconnect }) => {
-          if (starting.get() !== own) return;
+        lifetime.add(store.settings.subscribe((settings) => {
+          if (starting.get() !== own || settings.autoReconnect === lastAutoReconnect) return;
 
-          if (!autoReconnect) {
+          lastAutoReconnect = settings.autoReconnect;
+
+          if (!settings.autoReconnect) {
             revokeSavedPairing(saved.sessionId);
 
             return;
           }
 
-          const stored = store.getSessionRecord();
+          const stored = settings.sessions;
 
-          if (!stored || stored.sessionId === replaceableSessionId) store.setSessionRecord(saved);
+          if (!stored || stored.sessionId === previousPairing?.sessionId) {
+            store.setSettings({ ...settings, sessions: saved });
+          }
         }));
       }
 
@@ -296,14 +294,15 @@ export const createProvider = (
     catch (error_) {
       if (starting.get() !== own) throw error_;
 
-      const reason = attempt?.error.get();
+      const current = session.get();
+      const reason = current?.error.get();
 
-      if (reason === undefined && attempt?.status.get() === SessionStatus.DISCONNECTED) {
+      if (reason === undefined && current?.status.get() === SessionStatus.DISCONNECTED) {
         revokeSavedPairing(resumed?.sessionId);
       }
 
       setStarting(undefined);
-      void attempt?._internal.teardown().catch(error => log("failed to tear down session", error));
+      void current?._internal.teardown().catch(error => log("failed to tear down session", error));
       setSession(undefined);
       setError(reason ?? (error_ instanceof Error ? error_.message : "Connection failed"));
       setStatus(ProviderStatus.ERROR);
@@ -340,13 +339,13 @@ export const createProvider = (
 
     if (request.method === "wallet_revokePermissions") {
       const isActive = starting.get() !== undefined;
-      const revoked = isActive ? activeSessionId() : store.getSessionRecord()?.sessionId;
+      const revoked = isActive ? activeSessionId() : store.settings.get().sessions?.sessionId;
 
       if (!isActive) revokeSavedPairing(revoked);
 
       await closeSession();
 
-      if (revoked && store.getSessionRecord()?.sessionId === revoked) throw new Error("The saved pairing could not be deleted");
+      if (revoked && store.settings.get().sessions?.sessionId === revoked) throw new Error("The saved pairing could not be deleted");
 
       return;
     }

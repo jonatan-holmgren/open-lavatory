@@ -70,7 +70,7 @@ export const openlv = ({
       if (!isConnected && isReconnecting) {
         if (!provider.storage.settings.get().autoReconnect) throw new Error("Auto reconnect is disabled");
 
-        const saved = provider.storage.getSessionRecord();
+        const saved = provider.storage.settings.get().sessions;
 
         if (!saved) throw new Error("No saved session to resume");
 
@@ -138,7 +138,9 @@ export const openlv = ({
       async isAuthorized() {
         log("isAuthorized");
 
-        if (provider.storage.settings.get().autoReconnect && provider.storage.getSessionRecord()) return true;
+        const settings = provider.storage.settings.get();
+
+        if (settings.sessions && settings.autoReconnect) return true;
 
         const accounts = await getAccounts();
 

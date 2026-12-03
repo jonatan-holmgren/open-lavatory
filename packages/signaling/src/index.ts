@@ -53,7 +53,7 @@ export type SignalingHooks = {
   handshakeCipher: Cipher;
   keyPair: KeyPair;
   capabilities: PeerCapabilities;
-  resume?: { peerKey: PublicKey; ended: Promise<unknown>; };
+  peerKey?: PublicKey;
 };
 
 export type Peer = {
@@ -65,10 +65,8 @@ export type SignalingContext = {
   type: string;
 
   send: (message: object) => Promise<void>;
-  // Sends now and every 2 s until `done` settles
-  repeatUntil: (message: object, done: Promise<unknown>) => Promise<void>;
   sendCapabilities: () => Promise<void>;
-  resume: (ended: Promise<unknown>) => void;
+  resume: (linking: Scope) => void;
   setup: () => Promise<void>;
   teardown: () => Promise<void>;
 
@@ -101,11 +99,11 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
   const [status, setStatus] = observable<Status>(Status.STANDBY);
   const [peer, setPeer] = observable<Peer | undefined>(
-    hooks.resume && { peerKey: hooks.resume.peerKey, cipher: await createPeerCipher(keyPair, hooks.resume.peerKey) },
+    hooks.peerKey && { peerKey: hooks.peerKey, cipher: await createPeerCipher(keyPair, hooks.peerKey) },
   );
   const [peerCapabilities, setPeerCapabilities] = observable<PeerCapabilities | undefined>(undefined);
-  const [isTornDown, setTornDown] = observable(false);
-  let isResuming = hooks.resume !== undefined;
+  let isTornDown = false;
+  let isResuming = hooks.peerKey !== undefined;
   let resumeRetry: Scope | undefined;
 
   const emitter = new EventEmitter<SignalEventMap>();
@@ -113,7 +111,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
   scope.add(channel.teardown);
   scope.add(() => {
-    setTornDown(true);
+    isTornDown = true;
   });
 
   const handshake = scope.child();
@@ -127,7 +125,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
     const ciphertext = await cipher.encrypt(JSON.stringify(message));
 
-    if (isTornDown.get()) return;
+    if (isTornDown) return;
 
     await channel.publish(composeFrame(prefix, isHost ? "c" : "h", ciphertext));
   };
@@ -142,12 +140,6 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
     step.closeWhen(status, value => value !== next);
     step.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(prefix, message));
-  };
-
-  const repeatUntil = async (prefix: SignalingPrefix, message: SignalMessage, done: Promise<unknown>, repeat = scope.child()) => {
-    repeat.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(prefix, message));
-    await Promise.allSettled([done]);
-    await repeat.close();
   };
 
   const capabilitiesMessage = (): SignalMessage => ({
@@ -278,13 +270,13 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     }
   };
 
-  const resume = (ended: Promise<unknown>) => {
+  const resume = (linking: Scope) => {
     isResuming = true;
 
     if (isHost) return;
 
-    resumeRetry = scope.child();
-    void repeatUntil(XR_PREFIX, capabilitiesMessage(), ended, resumeRetry);
+    resumeRetry = linking.child();
+    resumeRetry.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(XR_PREFIX, capabilitiesMessage()));
   };
 
   const setup = async () => {
@@ -294,11 +286,8 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
     setStatus(Status.READY);
 
-    if (hooks.resume) {
+    if (hooks.peerKey) {
       setStatus(Status.ENCRYPTED);
-
-      resume(hooks.resume.ended);
-
       return;
     }
 
@@ -313,7 +302,6 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     setup,
     teardown: () => scope.close(),
     send: (message: object) => publish(XR_PREFIX, { type: "data", payload: message, timestamp: Date.now() }),
-    repeatUntil: (message: object, done: Promise<unknown>) => repeatUntil(XR_PREFIX, { type: "data", payload: message, timestamp: Date.now() }, done),
     sendCapabilities: () => publish(XR_PREFIX, capabilitiesMessage()),
     resume,
     status,

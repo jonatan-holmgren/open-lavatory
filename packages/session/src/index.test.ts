@@ -25,14 +25,18 @@ describe("Session", () => {
 
     await sessionA.connect();
 
-    const handshakeParametersA = sessionA.getHandshakeParameters();
-    const encodedUrl = encodeConnectionURL(handshakeParametersA);
+    const parameters = sessionA.getParameters();
+    const encodedUrl = encodeConnectionURL(parameters);
 
     console.log(encodedUrl);
 
     const decodedUrl = decodeConnectionURL(encodedUrl);
 
-    expect(decodedUrl).toEqual(handshakeParametersA);
+    const { keyPair, pairing, ...handshake } = parameters;
+
+    expect(keyPair.secretKey).toHaveLength(32);
+    expect(pairing).toBeUndefined();
+    expect(decodedUrl).toEqual(handshake);
 
     //
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -59,6 +63,7 @@ describe("Session", () => {
     await Promise.all([sessionA, sessionB].map(
       session => session.status.until(current => current === SessionStatus.CONNECTED),
     ));
+    expect(sessionA.getParameters().pairing?.transport.p).toBe("wrtc");
 
     //
     console.log("A", sessionA.status.get());

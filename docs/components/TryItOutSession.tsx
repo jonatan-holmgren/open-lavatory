@@ -1,7 +1,7 @@
 "use client";
 
 import type { Observable, SessionConnectionParameters } from "@openlv/core";
-import { generateKeyPair } from "@openlv/core/encryption";
+import { createProviderStorage } from "@openlv/provider/storage";
 import {
   type PeerInfo,
   type Session,
@@ -21,7 +21,6 @@ import {
   useState,
 } from "react";
 import { useConnection } from "wagmi";
-import * as z from "zod/mini";
 
 export type TryItRole = "dapp" | "wallet";
 
@@ -674,61 +673,10 @@ export const OpenLvDappMonitor = ({
   return null;
 };
 
-const STORAGE_KEY = "@openlv/docs/wallet-session";
+const walletSessionStorage = createProviderStorage({});
 
-const byte = z.number().check(z.int(), z.minimum(0), z.maximum(255));
-const keyBytes = z.pipe(
-  z.array(byte).check(z.length(32)),
-  z.transform((bytes: number[]) => Uint8Array.from(bytes)),
-);
-const nonEmptyString = z.string().check(z.minLength(1));
-const walletSessionSchema = z.object({
-  version: z.literal(1),
-  sessionId: z.string().check(z.regex(/^[A-Za-z0-9_-]{16}$/)),
-  h: z.string().check(z.regex(/^[0-9a-f]{16}$/)),
-  k: z.string().check(z.regex(/^[0-9a-f]{32}$/)),
-  p: nonEmptyString,
-  s: z.string(),
-  keyPair: z.object({ publicKey: keyBytes, secretKey: keyBytes }),
-  peerKey: keyBytes,
-  transport: z.object({ p: z.literal("wrtc") }),
-}).check(z.refine(({ keyPair, peerKey }) =>
-  generateKeyPair(keyPair.secretKey).publicKey.every((byte, index) => byte === keyPair.publicKey[index])
-  && peerKey.some((byte, index) => byte !== keyPair.publicKey[index]),
-));
-
-export const loadWalletSession = (): SessionConnectionParameters | undefined => {
-  try {
-    const raw = globalThis.localStorage.getItem(STORAGE_KEY);
-
-    return raw ? walletSessionSchema.safeParse(JSON.parse(raw)).data : undefined;
-  }
-  catch {
-    return undefined;
-  }
+export const saveWalletSession = (sessions: SessionConnectionParameters | undefined) => {
+  walletSessionStorage.setSettings({ ...walletSessionStorage.settings.get(), sessions });
 };
 
-export const saveWalletSession = (connection: SessionConnectionParameters) => {
-  try {
-    globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      ...connection,
-      keyPair: {
-        publicKey: Array.from(connection.keyPair.publicKey),
-        secretKey: Array.from(connection.keyPair.secretKey),
-      },
-      peerKey: Array.from(connection.peerKey),
-    }));
-  }
-  catch {
-    // Storage can be unavailable in privacy-restricted browsers.
-  }
-};
-
-export const clearWalletSession = () => {
-  try {
-    globalThis.localStorage.removeItem(STORAGE_KEY);
-  }
-  catch {
-    // Storage can be unavailable in privacy-restricted browsers.
-  }
-};
+export const loadWalletSession = () => walletSessionStorage.settings.get().sessions;

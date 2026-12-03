@@ -2,8 +2,8 @@
 
 /* eslint-disable no-restricted-syntax */
 import { openlv } from "@openlv/connector";
-import { encodeConnectionURL } from "@openlv/core";
-import { connectSession, createSession, type Session, SessionStatus } from "@openlv/session";
+import { decodeConnectionURL, encodeConnectionURL } from "@openlv/core";
+import { createSession, type Session, SessionStatus } from "@openlv/session";
 import { webrtc } from "@openlv/transport/webrtc";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import classNames from "classnames";
@@ -31,7 +31,6 @@ import { holesky, mainnet, sepolia } from "wagmi/chains";
 
 import {
   attachTryItSession,
-  clearWalletSession,
   loadWalletSession,
   OpenLvDappMonitor,
   peerInfoFromConnectionUrl,
@@ -233,18 +232,26 @@ const WalletUrlConnect = () => {
   const [connecting, setConnecting] = useState(false);
   const [active, setActive] = useState(false);
   const session = useTryItSession();
-  const walletSessionReference = useRef<Session | undefined>(undefined);
-  const detachReference = useRef<(() => void) | undefined>(undefined);
+  const walletSessionReference = useRef<{
+    session: Session;
+    detach: () => void;
+  } | undefined>(undefined);
 
   if (!walletClient) return null;
 
-  const endSession = async () => {
-    detachReference.current?.();
-    detachReference.current = undefined;
+  const releaseWalletSession = () => {
     const current = walletSessionReference.current;
 
     walletSessionReference.current = undefined;
-    clearWalletSession();
+    current?.detach();
+
+    return current?.session;
+  };
+
+  const endSession = async () => {
+    const current = releaseWalletSession();
+
+    saveWalletSession(undefined);
     setActive(false);
     setConnecting(false);
     session.resetSession();
@@ -268,12 +275,9 @@ const WalletUrlConnect = () => {
           onClick={async () => {
             setConnecting(true);
             const saved = loadWalletSession();
-            const previous = walletSessionReference.current;
+            const previous = releaseWalletSession();
             let attempt: Session | undefined;
 
-            walletSessionReference.current = undefined;
-            detachReference.current?.();
-            detachReference.current = undefined;
             session.resetSession();
             session.setPhase("establishing");
             session.setPeer(peerInfoFromConnectionUrl("wallet", url));
@@ -299,15 +303,14 @@ const WalletUrlConnect = () => {
                   },
                 }),
               };
-              const s = saved && encodeConnectionURL(saved) === url.trim()
-                ? await createSession(saved, [webrtc()], onMessage, options)
-                : await connectSession(url, onMessage, [webrtc()], options);
+              const parameters = saved && encodeConnectionURL(saved) === url.trim() ? saved : decodeConnectionURL(url);
+              const s = await createSession(parameters, [webrtc()], onMessage, options);
 
               attempt = s;
-              walletSessionReference.current = s;
-              detachReference.current = attachTryItSession(s, "wallet", session, {
-                logRequests: false,
-              });
+              walletSessionReference.current = {
+                session: s,
+                detach: attachTryItSession(s, "wallet", session, { logRequests: false }),
+              };
               setActive(true);
               await s.connect();
 
@@ -318,26 +321,26 @@ const WalletUrlConnect = () => {
                   || status === SessionStatus.DISCONNECTED,
               );
 
-              if (walletSessionReference.current !== s) return;
+              if (walletSessionReference.current?.session !== s) return;
 
               if (settled !== SessionStatus.CONNECTED) {
                 throw new Error(s.error.get() ?? "Session failed to connect");
               }
 
-              const connection = s.getConnectionParameters();
+              const { pairing } = s.getParameters();
 
-              if (connection) saveWalletSession(connection);
+              if (pairing) saveWalletSession(pairing);
 
               void s.status.until(status => status === SessionStatus.DISCONNECTED).then(() => {
-                if (walletSessionReference.current !== s) return;
+                if (walletSessionReference.current?.session !== s) return;
 
                 setActive(false);
 
-                if (!s.error.get()) clearWalletSession();
+                if (!s.error.get()) saveWalletSession(undefined);
               });
             }
             catch (error) {
-              if (attempt && walletSessionReference.current !== attempt) return;
+              if (attempt && walletSessionReference.current?.session !== attempt) return;
 
               setActive(false);
               session.setPhase("error");
@@ -350,7 +353,7 @@ const WalletUrlConnect = () => {
               });
             }
             finally {
-              if (!attempt || walletSessionReference.current === attempt) setConnecting(false);
+              if (!attempt || walletSessionReference.current?.session === attempt) setConnecting(false);
             }
           }}
           className={buttonClass}
@@ -467,7 +470,7 @@ const TryItOutInner = () => {
     <>
       <OpenLvDappMonitor
         onSessionBound={(s) => {
-          const h = s.getHandshakeParameters();
+          const h = s.getParameters();
           const connectionUrl = encodeConnectionURL(h);
 
           // Rebinding happens after the handshake too -- carry the already

@@ -60,6 +60,10 @@ export type SessionOptions = {
   info?: PeerInfo;
 };
 
+export type SessionParameters = SessionHandshakeParameters & Pick<SessionConnectionParameters, "keyPair"> & {
+  pairing?: SessionConnectionParameters;
+};
+
 /**
  * an OpenLV Session
  *
@@ -70,8 +74,8 @@ export type Session = {
   signalStatus: Observable<SignalStatus>;
   error: Observable<string | undefined>;
   peerInfo: Observable<PeerInfo | undefined>;
-  getHandshakeParameters(): SessionHandshakeParameters;
-  getConnectionParameters(): SessionConnectionParameters | undefined;
+  /** Includes private key material. Use encodeConnectionURL to produce a shareable URL. */
+  getParameters(): SessionParameters;
   connect(): Promise<void>;
   close(): Promise<void>;
   send(
@@ -133,8 +137,6 @@ export const createSession = async (
   const [status, setStatus] = observable<SessionStatus>(SessionStatus.CREATED);
   const [lastError, setLastError] = observable<string | undefined>(undefined);
   const [peerInfo, setPeerInfo] = observable<PeerInfo | undefined>(undefined);
-  const linkEnded = () => status.until(value => value === SessionStatus.CONNECTED || value === SessionStatus.DISCONNECTED);
-
   const setLastErrorIfUnset = (reason: string) => {
     if (lastError.get() === undefined) setLastError(reason);
   };
@@ -165,7 +167,7 @@ export const createSession = async (
     keyPair,
     capabilities,
     isHost,
-    resume: savedPairing && { peerKey: savedPairing.peerKey, ended: linkEnded() },
+    peerKey: savedPairing?.peerKey,
   });
 
   const scope = createScope();
@@ -237,18 +239,16 @@ export const createSession = async (
         messages.emit("message", message);
       }
     },
-    async subsend(message, options) {
+    async subsend(message) {
       if (!isCurrent()) return;
 
       const sessionMessage: SessionMessageRequest = {
         type: "request",
-        messageId: options?.messageId ?? crypto.randomUUID(),
+        messageId: message.messageId ?? crypto.randomUUID(),
         payload: message,
       };
 
-      if (!options?.repeatUntil) return await signal.send(sessionMessage);
-
-      await signal.repeatUntil(sessionMessage, Promise.race([options.repeatUntil, linkEnded()]));
+      await signal.send(sessionMessage);
     },
   });
 
@@ -275,38 +275,36 @@ export const createSession = async (
       setLastErrorIfUnset("Timed out establishing the peer-to-peer connection");
       updateStatus(SessionStatus.DISCONNECTED);
     });
+
+    return linking;
   };
 
-  const recover = async (transportScope: Scope) => {
-    beginLink();
-
-    try {
-      await transportScope.close();
-
-      if (status.get() === SessionStatus.LINKING) signal.resume(linkEnded());
-    }
-    catch (error) {
-      log("failed to close interrupted transport", error);
-      updateStatus(SessionStatus.DISCONNECTED);
-    }
-  };
-
-  const onTransportStateChange = (transportStatus: TransportStatus, transportScope: Scope) => {
+  const onTransportStateChange = async (transportStatus: TransportStatus, transportScope: Scope) => {
     if (transportStatus === TransportStatus.CONNECTED) {
       setLastError(undefined);
       updateStatus(SessionStatus.CONNECTED);
     }
 
-    if (transportStatus === TransportStatus.ERROR) {
-      setLastErrorIfUnset("Peer-to-peer transport failed");
+    if (transportStatus !== TransportStatus.ERROR) return;
 
-      if (status.get() === SessionStatus.CONNECTED) void recover(transportScope);
-      else updateStatus(SessionStatus.DISCONNECTED);
+    setLastErrorIfUnset("Peer-to-peer transport failed");
+
+    if (status.get() !== SessionStatus.CONNECTED) {
+      updateStatus(SessionStatus.DISCONNECTED);
+
+      return;
     }
-  };
 
-  const onTransportError = (reason?: string) => {
-    if (reason) setLastError(reason);
+    const linking = beginLink();
+
+    try {
+      await transportScope.close();
+      if (status.get() === SessionStatus.LINKING) signal.resume(linking);
+    }
+    catch (error) {
+      log("failed to close interrupted transport", error);
+      updateStatus(SessionStatus.DISCONNECTED);
+    }
   };
 
   const startTransport = async () => {
@@ -324,12 +322,14 @@ export const createSession = async (
 
     selectedTransportId = layer.transportId;
     const transportScope = scope.child();
-    const current: TransportLayer = createTransport(layer, peer.cipher, () => transport !== undefined && transport === current);
+    const current: TransportLayer = createTransport(layer, peer.cipher, () => transport === current);
 
     transport = current;
     transportScope.add(current.teardown);
-    transportScope.add(current.status.subscribe(value => onTransportStateChange(value, transportScope)));
-    transportScope.listen(current.emitter, "error", onTransportError);
+    transportScope.add(current.status.subscribe(value => void onTransportStateChange(value, transportScope)));
+    transportScope.listen(current.emitter, "error", (reason) => {
+      if (reason) setLastError(reason);
+    });
     transportScope.add(() => {
       if (transport === current) transport = undefined;
     });
@@ -390,21 +390,15 @@ export const createSession = async (
       updateStatus(SessionStatus.READY);
     }
 
-    if (
-      (
-        [
-          SignalStatus.HANDSHAKE,
-          SignalStatus.HANDSHAKE_PARTIAL,
-        ] as SignalStatus[]
-      ).includes(signalStatus)
-    ) {
+    if (signalStatus === SignalStatus.HANDSHAKE || signalStatus === SignalStatus.HANDSHAKE_PARTIAL) {
       updateStatus(SessionStatus.LINKING);
     }
 
     if (signalStatus === SignalStatus.ENCRYPTED) {
-      beginLink();
+      const linking = beginLink();
 
-      if (!savedPairing) void startTransport();
+      if (savedPairing) signal.resume(linking);
+      else void startTransport();
     }
 
     if (signalStatus === SignalStatus.ERROR) {
@@ -442,11 +436,19 @@ export const createSession = async (
     signalStatus: signal.status,
     error: lastError,
     peerInfo,
-    getHandshakeParameters: () => ({ ...handshakeParameters }),
-    getConnectionParameters() {
+    getParameters() {
       const peer = signal.peer.get();
+      const parameters = {
+        ...handshakeParameters,
+        keyPair: { publicKey: keyPair.publicKey.slice(), secretKey: keyPair.secretKey.slice() },
+      };
 
-      return peer && transport && status.get() === SessionStatus.CONNECTED ? { ...handshakeParameters, keyPair: { publicKey: keyPair.publicKey.slice(), secretKey: keyPair.secretKey.slice() }, peerKey: peer.peerKey.slice(), transport: { p: transport.type } } : undefined;
+      if (!peer || !transport || status.get() !== SessionStatus.CONNECTED) return parameters;
+
+      return {
+        ...parameters,
+        pairing: { ...parameters, peerKey: peer.peerKey.slice(), transport: { p: transport.type } },
+      };
     },
     async send(
       message: unknown,

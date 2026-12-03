@@ -1,3 +1,11 @@
+import {
+  decodeConnectionURL,
+  encodeConnectionURL,
+  type SessionConnectionParameters,
+} from "@openlv/core";
+import { fromBase64, isValidPeerKeyPair, toBase64 } from "@openlv/core/encryption";
+import * as z from "zod/mini";
+
 export const SIGNALING_PROTOCOLS = ["mqtt", "ntfy", "nostr"] as const;
 export type SignalingProtocol = (typeof SIGNALING_PROTOCOLS)[number];
 
@@ -62,6 +70,7 @@ export type ProviderStorage = {
   language?: string;
   transport?: TransportSettings;
   theme?: UserThemePreference;
+  sessions?: SessionConnectionParameters;
 };
 
 export type ProviderStorageV3 = ProviderStorage;
@@ -89,6 +98,59 @@ const asBool = (v: unknown, label: string): boolean =>
 
 const asString = (v: unknown, label: string): string =>
   (typeof v === "string" ? v : fail(`${label} must be a string`));
+
+const sessionKey = z.pipe(z.base64(), z.transform(fromBase64))
+  .check(z.refine(key => key.length === 32));
+const sessionURI = z.pipe(z.string(), z.transform(decodeConnectionURL));
+const sessionKeys = z.object({ publicKey: sessionKey, secretKey: sessionKey });
+const iceServerUrls = z.union([z.string(), z.array(z.string())]);
+const iceServer = z.object({
+  urls: iceServerUrls,
+  username: z.optional(z.string()),
+  credential: z.optional(z.string()),
+});
+const iceServers = z.optional(z.array(iceServer));
+const webrtcConfig = z.optional(z.object({ iceServers }));
+const sessionTransport = z.object({ p: z.literal("wrtc"), s: webrtcConfig });
+const sessionFields = z.object({
+  sessionURI,
+  sessionKeys,
+  peerKey: sessionKey,
+  transport: sessionTransport,
+  revision: z.literal(1),
+}).check(z.refine(({ sessionKeys, peerKey }) => isValidPeerKeyPair(sessionKeys, peerKey)));
+
+const sessionsSchema = z.pipe(
+  sessionFields,
+  z.transform(({ sessionURI, sessionKeys, peerKey, transport }): SessionConnectionParameters => ({
+    ...sessionURI,
+    keyPair: sessionKeys,
+    peerKey,
+    transport,
+  })),
+);
+
+const readSessions = (value: unknown) => {
+  try {
+    return sessionsSchema.safeParse(value).data;
+  }
+  catch {
+    return undefined;
+  }
+};
+
+const writeSessions = ({ keyPair, peerKey, transport, ...handshake }: SessionConnectionParameters) => ({
+  sessionURI: encodeConnectionURL(handshake),
+  sessionKeys: { publicKey: toBase64(keyPair.publicKey), secretKey: toBase64(keyPair.secretKey) },
+  peerKey: toBase64(peerKey),
+  transport,
+  revision: 1,
+});
+
+export const serializeProviderStorage = ({ sessions, ...settings }: ProviderStorage) => JSON.stringify({
+  ...settings,
+  sessions: sessions && writeSessions(sessions),
+});
 
 const asTheme = (v: unknown): UserThemePreference =>
   (v === "light" || v === "dark" || v === "system"
@@ -192,6 +254,8 @@ const readV3 = (v: unknown): ProviderStorageV3 => {
 
   if (o.version !== 3) fail("storage version must be 3");
 
+  const sessions = readSessions(o.sessions);
+
   return {
     version: 3,
     ...readCore(o),
@@ -199,6 +263,7 @@ const readV3 = (v: unknown): ProviderStorageV3 => {
     ...((typeof o.language === "string") && { language: o.language }),
     ...(o.transport !== undefined && { transport: readTransport(o.transport) }),
     ...(o.theme !== undefined && { theme: asTheme(o.theme) }),
+    ...(sessions && { sessions }),
   };
 };
 

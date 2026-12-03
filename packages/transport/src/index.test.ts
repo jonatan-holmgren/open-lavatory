@@ -5,10 +5,7 @@ import { describe, expect, it } from "vitest";
 import { Status, type TransportMessage } from "./index.js";
 import { webrtc } from "./webrtc/index.js";
 
-type RelayEvents = {
-  signal: (message: TransportMessage, requestId?: string) => void;
-  message: (message: object) => void;
-};
+type RelayEvents = { signal: TransportMessage; message: object; };
 
 describe("Transport", () => {
   it("should be able to create a transport", async () => {
@@ -19,8 +16,8 @@ describe("Transport", () => {
 
     const transportA = webrtc().create({
       cipher,
-      subsend: async (message, options) => {
-        signalA.emit("signal", message, options?.messageId);
+      subsend: async (m) => {
+        signalA.emit("signal", m);
       },
       isHost: true,
       onmessage: (m) => {
@@ -29,8 +26,8 @@ describe("Transport", () => {
     });
     const transportB = webrtc().create({
       cipher,
-      subsend: async (message, options) => {
-        signalB.emit("signal", message, options?.messageId);
+      subsend: async (m) => {
+        signalB.emit("signal", m);
       },
       isHost: false,
       onmessage: (m) => {
@@ -38,13 +35,13 @@ describe("Transport", () => {
       },
     });
 
-    signalA.on("signal", (message, requestId) => {
-      console.log("messageA", message);
-      void transportB.handle(message, requestId);
+    signalA.on("signal", (m) => {
+      console.log("messageA", m);
+      void transportB.handle(m);
     });
-    signalB.on("signal", (message, requestId) => {
-      console.log("messageB", message);
-      void transportA.handle(message, requestId);
+    signalB.on("signal", (m) => {
+      console.log("messageB", m);
+      void transportA.handle(m);
     });
 
     console.log("test: setup");

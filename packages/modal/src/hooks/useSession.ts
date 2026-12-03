@@ -24,7 +24,7 @@ export const useSession = () => {
   });
 
   const uri = createMemo(() => {
-    const parameters = session()?.getHandshakeParameters();
+    const parameters = session()?.getParameters();
 
     return parameters ? encodeConnectionURL(parameters) : undefined;
   });
