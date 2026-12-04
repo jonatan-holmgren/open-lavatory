@@ -39,6 +39,7 @@ const getStorage = () => {
 
 export type ProviderStorageR = {
   settings: Observable<ProviderStorage>;
+  getSettings: () => ProviderStorage;
   setSettings: (update: ProviderStorage) => void;
 };
 
@@ -47,13 +48,16 @@ export const createProviderStorage = ({
   defaultAutoReconnect = DEFAULT_SETTINGS.autoReconnect,
 }: ProviderStorageParameters): ProviderStorageR => {
   const io = storage ?? getStorage() ?? createPassthrough();
-  const initialSettings = io.getItem(DEFAULT_STORAGE_KEY);
-  const [settings, setSettings] = observable<ProviderStorage>(
-    initialSettings ? parseProviderStorage(initialSettings) : { ...DEFAULT_SETTINGS, autoReconnect: defaultAutoReconnect },
-  );
+  const getSettings = () => {
+    const stored = io.getItem(DEFAULT_STORAGE_KEY);
+
+    return stored ? parseProviderStorage(stored) : { ...DEFAULT_SETTINGS, autoReconnect: defaultAutoReconnect };
+  };
+  const [settings, setSettings] = observable<ProviderStorage>(getSettings());
 
   return {
     settings,
+    getSettings,
     setSettings: (update: ProviderStorage) => {
       io.setItem(DEFAULT_STORAGE_KEY, serializeProviderStorage(update));
       setSettings(update);

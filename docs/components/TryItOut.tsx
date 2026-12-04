@@ -2,8 +2,8 @@
 
 /* eslint-disable no-restricted-syntax */
 import { openlv } from "@openlv/connector";
-import { decodeConnectionURL, encodeConnectionURL } from "@openlv/core";
-import { createSession, type Session, SessionStatus } from "@openlv/session";
+import { encodeConnectionURL } from "@openlv/core";
+import { connectSession, type Session, SessionStatus } from "@openlv/session";
 import { webrtc } from "@openlv/transport/webrtc";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import classNames from "classnames";
@@ -31,10 +31,8 @@ import { holesky, mainnet, sepolia } from "wagmi/chains";
 
 import {
   attachTryItSession,
-  loadWalletSession,
   OpenLvDappMonitor,
   peerInfoFromConnectionUrl,
-  saveWalletSession,
   shimWalletOnMessage,
   TryItSessionPanel,
   TryItSessionProvider,
@@ -48,7 +46,6 @@ const config = createConfig({
   connectors: [
     openlv({
       config: {
-        resume: true,
         info: {
           identity: "sh.openlv.docs",
           name: "OpenLV Docs",
@@ -224,38 +221,22 @@ const PersonalSignCard = () => {
 const WalletUrlConnect = () => {
   const walletClient = useClient();
   const connections = useConnections();
-  const [url, setUrl] = useState(() => {
-    const saved = loadWalletSession();
-
-    return saved ? encodeConnectionURL(saved) : "";
-  });
+  const [url, setUrl] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [active, setActive] = useState(false);
   const session = useTryItSession();
-  const walletSessionReference = useRef<{
-    session: Session;
-    detach: () => void;
-  } | undefined>(undefined);
+  const walletSessionReference = useRef<Session | undefined>(undefined);
+  const detachReference = useRef<(() => void) | undefined>(undefined);
 
   if (!walletClient) return null;
 
-  const releaseWalletSession = () => {
-    const current = walletSessionReference.current;
-
-    walletSessionReference.current = undefined;
-    current?.detach();
-
-    return current?.session;
-  };
-
   const endSession = async () => {
-    const current = releaseWalletSession();
-
-    saveWalletSession(undefined);
+    detachReference.current?.();
+    detachReference.current = undefined;
+    await walletSessionReference.current?.close();
+    walletSessionReference.current = undefined;
     setActive(false);
-    setConnecting(false);
     session.resetSession();
-    await current?.close();
   };
 
   return (
@@ -264,27 +245,21 @@ const WalletUrlConnect = () => {
         <input
           type="text"
           value={url}
-          onChange={event => setUrl(event.target.value)}
+          onChange={e => setUrl(e.target.value)}
           placeholder="openlv://..."
-          disabled={connecting || active}
+          disabled={connecting}
           className={`${buttonClass} block w-full grow border px-3 py-1 placeholder:text-neutral-500`}
         />
         <button
           type="button"
-          disabled={connecting || active || !url.trim()}
+          disabled={connecting || !url.trim()}
           onClick={async () => {
             setConnecting(true);
-            const saved = loadWalletSession();
-            const previous = releaseWalletSession();
-            let attempt: Session | undefined;
-
-            session.resetSession();
+            await endSession();
             session.setPhase("establishing");
             session.setPeer(peerInfoFromConnectionUrl("wallet", url));
 
             try {
-              await previous?.close();
-
               const walletConnector = connections[0]?.connector;
               const client = (await walletConnector?.getProvider()) as EIP1193Provider;
               // EIP-6963 icons are data URIs of arbitrary size; anything over
@@ -293,24 +268,25 @@ const WalletUrlConnect = () => {
                 = walletConnector?.icon && walletConnector.icon.length <= 8192
                   ? walletConnector.icon
                   : undefined;
-              const onMessage = shimWalletOnMessage("wallet", message => client.request(message as never), session);
-              const options = {
-                ...(walletConnector && {
-                  info: {
-                    identity: `sh.openlv.docs.${walletConnector.id}`,
-                    name: walletConnector.name,
-                    ...(walletIcon && { icon: walletIcon }),
-                  },
-                }),
-              };
-              const parameters = saved && encodeConnectionURL(saved) === url.trim() ? saved : decodeConnectionURL(url);
-              const s = await createSession(parameters, [webrtc()], onMessage, options);
+              const s = await connectSession(
+                url,
+                shimWalletOnMessage("wallet", message => client.request(message as never), session),
+                [webrtc()],
+                walletConnector
+                  ? {
+                      info: {
+                        identity: `sh.openlv.docs.${walletConnector.id}`,
+                        name: walletConnector.name,
+                        ...(walletIcon && { icon: walletIcon }),
+                      },
+                    }
+                  : undefined,
+              );
 
-              attempt = s;
-              walletSessionReference.current = {
-                session: s,
-                detach: attachTryItSession(s, "wallet", session, { logRequests: false }),
-              };
+              walletSessionReference.current = s;
+              detachReference.current = attachTryItSession(s, "wallet", session, {
+                logRequests: false,
+              });
               setActive(true);
               await s.connect();
 
@@ -321,28 +297,11 @@ const WalletUrlConnect = () => {
                   || status === SessionStatus.DISCONNECTED,
               );
 
-              if (walletSessionReference.current?.session !== s) return;
-
               if (settled !== SessionStatus.CONNECTED) {
                 throw new Error(s.error.get() ?? "Session failed to connect");
               }
-
-              const { pairing } = s.getParameters();
-
-              if (pairing) saveWalletSession(pairing);
-
-              void s.status.until(status => status === SessionStatus.DISCONNECTED).then(() => {
-                if (walletSessionReference.current?.session !== s) return;
-
-                setActive(false);
-
-                if (!s.error.get()) saveWalletSession(undefined);
-              });
             }
             catch (error) {
-              if (attempt && walletSessionReference.current?.session !== attempt) return;
-
-              setActive(false);
               session.setPhase("error");
               session.appendEntry({
                 role: "wallet",
@@ -353,7 +312,7 @@ const WalletUrlConnect = () => {
               });
             }
             finally {
-              if (!attempt || walletSessionReference.current?.session === attempt) setConnecting(false);
+              setConnecting(false);
             }
           }}
           className={buttonClass}
@@ -463,14 +422,14 @@ const Connectors = () => {
 };
 
 const TryItOutInner = () => {
-  const { status } = useConnection();
+  const { isConnected } = useConnection();
   const session = useTryItSession();
 
   return (
     <>
       <OpenLvDappMonitor
         onSessionBound={(s) => {
-          const h = s.getParameters();
+          const h = s.getHandshakeParameters();
           const connectionUrl = encodeConnectionURL(h);
 
           // Rebinding happens after the handshake too -- carry the already
@@ -485,14 +444,9 @@ const TryItOutInner = () => {
           }));
         }}
       />
-      {match(status)
-        .with("connected", () => <Connected />)
-        .with("connecting", "reconnecting", () => (
-          <p role="status" className="p-4 text-sm text-(--vocs-color_textSecondary)">
-            {status === "reconnecting" ? "Reconnecting..." : "Connecting..."}
-          </p>
-        ))
-        .with("disconnected", () => <Connectors />)
+      {match(isConnected)
+        .with(true, () => <Connected />)
+        .with(false, () => <Connectors />)
         .exhaustive()}
     </>
   );

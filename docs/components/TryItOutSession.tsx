@@ -1,7 +1,6 @@
 "use client";
 
-import type { Observable, SessionConnectionParameters } from "@openlv/core";
-import { createProviderStorage } from "@openlv/provider/storage";
+import type { Observable } from "@openlv/core";
 import {
   type PeerInfo,
   type Session,
@@ -28,7 +27,6 @@ export type ConnectionPhase
   = | "idle"
     | "establishing"
     | "linked"
-    | "reconnecting"
     | "connected"
     | "error";
 
@@ -78,12 +76,12 @@ const nextLogId = () =>
   `${Date.now().toString(36)}-${Math.random().toString(36)
     .slice(2, 8)}`;
 
-const sessionToPhase = (status: SessionStatus, error?: string): ConnectionPhase => {
+const sessionToPhase = (status: SessionStatus): ConnectionPhase => {
   if (status === SessionStatus.CONNECTED) return "connected";
 
-  if (status === SessionStatus.DISCONNECTED) return error ? "error" : "idle";
+  if (status === SessionStatus.DISCONNECTED) return "error";
 
-  if (status === SessionStatus.LINKING) return error ? "reconnecting" : "linked";
+  if (status === SessionStatus.LINKING) return "linked";
 
   return "establishing";
 };
@@ -222,7 +220,7 @@ export const attachTryItSession = (
   // the session as it stands before it reports any change to it.
   const unsubscribes = [
     session.status.subscribe((status) => {
-      actions.setPhase(sessionToPhase(status, session.error.get()));
+      actions.setPhase(sessionToPhase(status));
       logSession();
     }),
     session.signalStatus.subscribe(logSession),
@@ -354,7 +352,6 @@ const phaseLabel: Record<ConnectionPhase, string> = {
   idle: "Not connected",
   establishing: "Connecting...",
   linked: "Opening channel",
-  reconnecting: "Reconnecting…",
   connected: "Connected",
   error: "Failed",
 };
@@ -363,7 +360,6 @@ const phaseDotClass: Record<ConnectionPhase, string> = {
   idle: "bg-[var(--vocs-color_textSecondary)]",
   establishing: "bg-[var(--vocs-color_textSecondary)] animate-pulse",
   linked: "bg-[var(--vocs-color_textSecondary)] animate-pulse",
-  reconnecting: "bg-[var(--vocs-color_textSecondary)] animate-pulse",
   connected: "bg-[var(--vocs-color_text)]",
   error: "bg-[var(--vocs-color_textSecondary)]",
 };
@@ -672,11 +668,3 @@ export const OpenLvDappMonitor = ({
 
   return null;
 };
-
-const walletSessionStorage = createProviderStorage({});
-
-export const saveWalletSession = (sessions: SessionConnectionParameters | undefined) => {
-  walletSessionStorage.setSettings({ ...walletSessionStorage.settings.get(), sessions });
-};
-
-export const loadWalletSession = () => walletSessionStorage.settings.get().sessions;

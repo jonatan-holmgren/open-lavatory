@@ -58,6 +58,8 @@ export type SessionStatus = (typeof SessionStatus)[keyof typeof SessionStatus];
 
 export type SessionOptions = {
   info?: PeerInfo;
+  /** Automatically replace an interrupted live transport. Defaults to false. */
+  restart?: boolean;
 };
 
 export type SessionParameters = SessionHandshakeParameters & Pick<SessionConnectionParameters, "keyPair"> & {
@@ -75,7 +77,7 @@ export type Session = {
   error: Observable<string | undefined>;
   peerInfo: Observable<PeerInfo | undefined>;
   /** Includes private key material. Use encodeConnectionURL to produce a shareable URL. */
-  getParameters(): SessionParameters;
+  getHandshakeParameters(): SessionParameters;
   connect(): Promise<void>;
   close(): Promise<void>;
   send(
@@ -142,6 +144,7 @@ export const createSession = async (
 
     if (previous === newStatus) return;
 
+    log("updateStatus", newStatus);
     setStatus(newStatus);
 
     if (previous === SessionStatus.CONNECTED && newStatus === SessionStatus.LINKING) {
@@ -176,7 +179,7 @@ export const createSession = async (
   scope.add(signal.teardown);
   scope.add(signal.peerCapabilities.subscribe(received => setPeerInfo(received?.info)));
 
-  let transport: TransportLayer | undefined;
+  let active: { transport: TransportLayer; scope: Scope; } | undefined;
   let selectedTransportId = savedPairing?.transport.p;
 
   scope.closeWhen(status, value => value === SessionStatus.DISCONNECTED);
@@ -201,7 +204,7 @@ export const createSession = async (
 
       if (message["type"] === "request") {
         const messageId = message["messageId"];
-        const source = transport;
+        const source = active?.transport;
 
         try {
           // Immediately acknowledge receipt so the sender's ack-timeout does
@@ -277,7 +280,7 @@ export const createSession = async (
     return linking;
   };
 
-  const onTransportStateChange = async (transportStatus: TransportStatus, transportScope: Scope) => {
+  const onTransportStateChange = async (transportStatus: TransportStatus) => {
     if (transportStatus === TransportStatus.CONNECTED) {
       setLastError(undefined);
       updateStatus(SessionStatus.CONNECTED);
@@ -285,23 +288,13 @@ export const createSession = async (
 
     if (transportStatus !== TransportStatus.ERROR) return;
 
-    if (status.get() !== SessionStatus.CONNECTED) return failLink("Peer-to-peer transport failed");
+    if (!options?.restart || status.get() !== SessionStatus.CONNECTED) return failLink("Peer-to-peer transport failed");
 
-    setLastError(lastError.get() ?? "Peer-to-peer transport failed");
-    const linking = beginLink();
-
-    try {
-      await transportScope.close();
-      if (status.get() === SessionStatus.LINKING) signal.resume(linking);
-    }
-    catch (error) {
-      log("failed to close interrupted transport", error);
-      updateStatus(SessionStatus.DISCONNECTED);
-    }
+    await recoverTransport();
   };
 
   const startTransport = async () => {
-    if (transport) return;
+    if (active || status.get() !== SessionStatus.LINKING) return;
 
     const layer = selectTransportLayer();
     const peer = signal.peer.get();
@@ -310,40 +303,56 @@ export const createSession = async (
 
     selectedTransportId = layer.transportId;
     const transportScope = scope.child();
-    const current: TransportLayer = createTransport(layer, peer.cipher, () => transport === current);
+    const current: TransportLayer = createTransport(layer, peer.cipher, () => active?.transport === current);
 
-    transport = current;
+    active = { transport: current, scope: transportScope };
     transportScope.add(current.teardown);
-    transportScope.add(current.status.subscribe(value => void onTransportStateChange(value, transportScope)));
+    transportScope.add(current.status.subscribe(value => void onTransportStateChange(value)));
     transportScope.listen(current.emitter, "error", (reason) => {
       if (reason) setLastError(reason);
     });
     transportScope.add(() => {
-      if (transport === current) transport = undefined;
+      if (active?.transport === current) active = undefined;
     });
 
     try {
       await current.setup();
     }
     catch (error) {
-      if (transport !== current) return;
+      if (active?.transport !== current) return;
 
       log("transport setup failed", error);
       failLink(error instanceof Error ? error.message : "Transport setup failed");
     }
   };
 
-  const onPeerCapabilities = async () => {
-    if (status.get() !== SessionStatus.LINKING) return;
-
-    if (!transport) await startTransport();
+  const recoverTransport = async (isPeerReady = false) => {
+    const linking = beginLink();
 
     try {
-      if (isHost) await signal.sendCapabilities();
+      await active?.scope.close();
+
+      if (status.get() !== SessionStatus.LINKING) return;
+
+      if (!isHost) await startTransport();
+
+      if (status.get() !== SessionStatus.LINKING) return;
+
+      signal.announceCapabilities(linking);
+
+      if (isHost && isPeerReady) await startTransport();
     }
     catch (error) {
-      log("failed to answer capabilities", error);
+      failLink(error instanceof Error ? error.message : "Transport recovery failed");
     }
+  };
+
+  const onPeerCapabilities = async () => {
+    if (status.get() === SessionStatus.CONNECTED && options?.restart) {
+      setLastError("Peer restarted its transport");
+      await recoverTransport(true);
+    }
+    else if (isHost && status.get() === SessionStatus.LINKING) await startTransport();
   };
 
   const onSignalMessage = async (sessionMessage: object) => {
@@ -357,7 +366,7 @@ export const createSession = async (
 
       if (!isMatching({ type: P.string, payload: P.string, messageId: P.optional(P.string) }, received)) return;
 
-      if (!transport && selectedTransportId && status.get() === SessionStatus.LINKING) await startTransport();
+      const transport = active?.transport;
 
       if (!transport || status.get() !== SessionStatus.LINKING) return log("dropping negotiation message: no transport, or transport open");
 
@@ -382,10 +391,11 @@ export const createSession = async (
     }
 
     if (signalStatus === SignalStatus.ENCRYPTED) {
-      const linking = beginLink();
-
-      if (savedPairing) signal.resume(linking);
-      else void startTransport();
+      if (savedPairing) void recoverTransport();
+      else {
+        beginLink();
+        void startTransport();
+      }
     }
 
     if (signalStatus === SignalStatus.ERROR) {
@@ -410,7 +420,7 @@ export const createSession = async (
     },
     async close() {
       try {
-        await transport?.send({ type: "close" } satisfies SessionMessage);
+        await active?.transport.send({ type: "close" } satisfies SessionMessage);
       }
       catch (error) {
         log("failed to send close to peer", error);
@@ -422,8 +432,9 @@ export const createSession = async (
     signalStatus: signal.status,
     error: lastError,
     peerInfo,
-    getParameters() {
+    getHandshakeParameters() {
       const peer = signal.peer.get();
+      const transport = active?.transport;
       const parameters = {
         ...handshakeParameters,
         keyPair: { publicKey: keyPair.publicKey.slice(), secretKey: keyPair.secretKey.slice() },
@@ -441,6 +452,8 @@ export const createSession = async (
       ackTimeout: number = 10_000,
       responseTimeout: number = 60 * 60_000,
     ) {
+      const transport = active?.transport;
+
       if (!transport || status.get() !== SessionStatus.CONNECTED) {
         throw new Error("Session not ready");
       }
@@ -452,11 +465,9 @@ export const createSession = async (
         payload: message,
       };
 
-      const current = transport;
+      await transport.send(sessionMessage);
 
-      await current.send(sessionMessage);
-
-      if (transport !== current || status.get() !== SessionStatus.CONNECTED) {
+      if (active?.transport !== transport || status.get() !== SessionStatus.CONNECTED) {
         throw new Error(lastError.get() ?? "Session interrupted");
       }
 
@@ -466,7 +477,7 @@ export const createSession = async (
       signal,
       teardown,
       get transport() {
-        return transport;
+        return active?.transport;
       },
     },
     emitter,

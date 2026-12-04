@@ -12,7 +12,6 @@
     "@openlv/connector": "workspace:*",
     "@openlv/core": "workspace:*",
     "@openlv/modal": "workspace:*",
-    "@openlv/provider": "workspace:*",
     "@openlv/session": "workspace:*",
     "@openlv/transport": "workspace:*",
     "@tanstack/react-query": "^5.101.4",
@@ -28,8 +27,7 @@
     "viem": "^2.55.4",
     "vocs": "2.6.1",
     "wagmi": "^3.7.3",
-    "waku": "1.0.0-beta.7",
-    "zod": "^4.6.7"
+    "waku": "1.0.0-beta.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

@@ -1,3 +1,4 @@
+import { createScope } from "@openlv/core";
 import {
   createHandshakeCipher,
   generateKeyPair,
@@ -5,21 +6,17 @@ import {
 } from "@openlv/core/encryption";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createSignalingLayer, Status, type SignalingLayer } from "./index.js";
+import { createSignalingLayer, type SignalingLayer, Status } from "./index.js";
 import type { PeerCapabilities } from "./messages.js";
 import type { SignalingChannel } from "./protocol.js";
 
 const realSetTimeout = globalThis.setTimeout;
 
-/**
- * In-memory topic emulating a public relay: every publish is delivered to
- * all subscribers (including the sender, like MQTT echo). A `drop` predicate
- * simulates lossy delivery.
- */
-const neverDrop = () => false;
+// The topic echoes frames to all subscribers unless the test drops them.
+const shouldDropNoFrames = () => false;
 
 type Topic = {
-  setDrop: (function_: (payload: string, index: number) => boolean) => void;
+  setDrop: (shouldDropFrame: (payload: string, index: number) => boolean) => void;
   setCopies: (copies: number) => void;
   inject: (payload: string) => void;
   channel: () => SignalingChannel;
@@ -30,7 +27,7 @@ type Topic = {
 const createTopic = (): Topic => {
   const subscribers: ((payload: string) => void)[] = [];
   const frames: string[] = [];
-  let drop: (payload: string, index: number) => boolean = neverDrop;
+  let shouldDrop: (payload: string, index: number) => boolean = shouldDropNoFrames;
   let copies = 1;
 
   return {
@@ -38,8 +35,8 @@ const createTopic = (): Topic => {
     setCopies(count: number) {
       copies = count;
     },
-    setDrop(function_: (payload: string, index: number) => boolean) {
-      drop = function_;
+    setDrop(shouldDropFrame: (payload: string, index: number) => boolean) {
+      shouldDrop = shouldDropFrame;
     },
     inject(payload: string) {
       for (const subscriber of subscribers) subscriber(payload);
@@ -54,7 +51,7 @@ const createTopic = (): Topic => {
 
           frames.push(payload);
 
-          if (drop(payload, index)) return;
+          if (shouldDrop(payload, index)) return;
 
           // Deliver asynchronously, as a real relay would.
           queueMicrotask(() => {
@@ -182,6 +179,12 @@ describe("signaling handshake (in-memory relay)", () => {
   let host: SignalingLayer;
   let client: SignalingLayer;
 
+  const startPair = async (topic: Topic) => {
+    ({ host, client } = await setupPair(topic));
+    await host.setup();
+    await client.setup();
+  };
+
   afterEach(async () => {
     await host?.teardown();
     await client?.teardown();
@@ -195,10 +198,7 @@ describe("signaling handshake (in-memory relay)", () => {
 
     await host.setup();
 
-    const encrypted = Promise.all([
-      waitForState(host, Status.ENCRYPTED),
-      waitForState(client, Status.ENCRYPTED),
-    ]);
+    const encrypted = bothEncrypted(host, client);
 
     await client.setup();
     await encrypted;
@@ -217,10 +217,7 @@ describe("signaling handshake (in-memory relay)", () => {
 
     await host.setup();
 
-    const encrypted = Promise.all([
-      waitForState(host, Status.ENCRYPTED),
-      waitForState(client, Status.ENCRYPTED),
-    ]);
+    const encrypted = bothEncrypted(host, client);
 
     await client.setup();
     await encrypted;
@@ -243,10 +240,7 @@ describe("signaling handshake (in-memory relay)", () => {
     topic.inject("hcQUJDRA==");
     topic.inject("xh!!!not-base64!!!");
 
-    const encrypted = Promise.all([
-      waitForState(host, Status.ENCRYPTED),
-      waitForState(client, Status.ENCRYPTED),
-    ]);
+    const encrypted = bothEncrypted(host, client);
 
     await client.setup();
     topic.inject("hcgarbage-mid-handshake");
@@ -302,10 +296,7 @@ describe("signaling handshake (in-memory relay)", () => {
 
       await host.setup();
 
-      const encrypted = Promise.all([
-        waitForState(host, Status.ENCRYPTED),
-        waitForState(client, Status.ENCRYPTED),
-      ]);
+      const encrypted = bothEncrypted(host, client);
 
       await client.setup();
       await encrypted;
@@ -375,14 +366,33 @@ describe("signaling handshake (in-memory relay)", () => {
       vi.useRealTimers();
     });
 
+    it.each([false, true])("bounds recovery announcements with the attempt canceled = %s", async (shouldCancel) => {
+      const topic = createTopic();
+
+      await startPair(topic);
+      await bothEncrypted(host, client);
+      await advance(0);
+
+      topic.setDrop(() => true);
+      const start = topic.frames.length;
+      const linking = createScope();
+
+      host.announceCapabilities(linking);
+      await advance(0);
+
+      if (shouldCancel) await linking.close();
+
+      for (const delay of [2500, 4500, 8500, 16_500, 60_000]) await advance(delay);
+
+      await linking.close();
+      expect(topic.frames.length - start).toBe(shouldCancel ? 1 : 5);
+    });
+
     it("sends a dropped flash again after 2 seconds", async () => {
       const topic = createTopic();
 
       topic.setDrop((_payload, index) => index === 0);
-      ({ host, client } = await setupPair(topic));
-
-      await host.setup();
-      await client.setup();
+      await startPair(topic);
 
       await advance(1999);
       expect(host.status.get()).toBe(Status.READY);
@@ -405,10 +415,7 @@ describe("signaling handshake (in-memory relay)", () => {
         return true;
       });
 
-      ({ host, client } = await setupPair(topic));
-
-      await host.setup();
-      await client.setup();
+      await startPair(topic);
 
       const encrypted = bothEncrypted(host, client);
 
@@ -441,10 +448,7 @@ describe("signaling handshake (in-memory relay)", () => {
       const topic = createTopic();
 
       topic.setDrop(() => true);
-      ({ host, client } = await setupPair(topic));
-
-      await host.setup();
-      await client.setup();
+      await startPair(topic);
 
       await advance(29_999);
       // The first flash and one re-send every 2 seconds from 2 s to 28 s
@@ -461,10 +465,7 @@ describe("signaling handshake (in-memory relay)", () => {
       const topic = createTopic();
 
       topic.setDrop(() => true);
-      ({ host, client } = await setupPair(topic));
-
-      await host.setup();
-      await client.setup();
+      await startPair(topic);
       await advance(5000);
       await client.teardown();
 
@@ -479,10 +480,7 @@ describe("signaling handshake (in-memory relay)", () => {
 
       // The host's capabilities never arrive, so both peers stay in handshake-partial
       topic.setDrop(payload => payload.startsWith("xc"));
-      ({ host, client } = await setupPair(topic));
-
-      await host.setup();
-      await client.setup();
+      await startPair(topic);
       await Promise.all([host, client].map(layer => waitForState(layer, Status.HANDSHAKE_PARTIAL)));
 
       const sent = topic.frames.length;

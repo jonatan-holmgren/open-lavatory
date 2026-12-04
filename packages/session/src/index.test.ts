@@ -25,7 +25,7 @@ describe("Session", () => {
 
     await sessionA.connect();
 
-    const parameters = sessionA.getParameters();
+    const parameters = sessionA.getHandshakeParameters();
     const encodedUrl = encodeConnectionURL(parameters);
 
     console.log(encodedUrl);
@@ -63,7 +63,7 @@ describe("Session", () => {
     await Promise.all([sessionA, sessionB].map(
       session => session.status.until(current => current === SessionStatus.CONNECTED),
     ));
-    expect(sessionA.getParameters().pairing?.transport.p).toBe("wrtc");
+    expect(sessionA.getHandshakeParameters().pairing?.transport.p).toBe("wrtc");
 
     //
     console.log("A", sessionA.status.get());

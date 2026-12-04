@@ -65,8 +65,7 @@ export type SignalingContext = {
   type: string;
 
   send: (message: object) => Promise<void>;
-  sendCapabilities: () => Promise<void>;
-  resume: (linking: Scope) => void;
+  announceCapabilities: (linking: Scope) => void;
   setup: () => Promise<void>;
   teardown: () => Promise<void>;
 
@@ -102,7 +101,9 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     hooks.peerKey && { peerKey: hooks.peerKey, cipher: await createPeerCipher(keyPair, hooks.peerKey) },
   );
   const [peerCapabilities, setPeerCapabilities] = observable<PeerCapabilities | undefined>(undefined);
-  let isResuming = hooks.peerKey !== undefined;
+  let initialPeerTimestamp: number | undefined;
+  let peerTimestamp = 0;
+  let localTimestamp = 0;
 
   const emitter = new EventEmitter<SignalEventMap>();
   const scope = createScope();
@@ -140,11 +141,12 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     step.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(prefix, message));
   };
 
-  const capabilitiesMessage = (): SignalMessage => ({
-    type: "capabilities",
-    payload: capabilities,
-    timestamp: Date.now(),
-  });
+  const capabilitiesMessage = (): SignalMessage => {
+    localTimestamp = Math.max(Date.now(), localTimestamp + 1);
+
+    return { type: "capabilities", payload: capabilities, timestamp: localTimestamp };
+  };
+  const initialCapabilities = capabilitiesMessage();
   const pubkeyMessage = (): SignalMessage => ({
     type: "pubkey",
     payload: { publicKey: toBase64(keyPair.publicKey) },
@@ -195,42 +197,43 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
       return;
     }
 
-    enterStep(Status.HANDSHAKE, Status.HANDSHAKE_PARTIAL, XR_PREFIX, capabilitiesMessage(), { peerKey, cipher });
+    enterStep(Status.HANDSHAKE, Status.HANDSHAKE_PARTIAL, XR_PREFIX, initialCapabilities, { peerKey, cipher });
   };
 
   const handleEncryptedFrame = async (message: SignalMessage) => {
-    await match({ msg: message, status: status.get(), isHost, isResuming })
+    await match({ msg: message, status: status.get() })
       .with(
         { msg: { type: "capabilities" }, status: Status.HANDSHAKE_PARTIAL },
-        async ({ msg: { payload: messagePayload } }) => {
-          await setPeerCapabilities(messagePayload);
+        async ({ msg }) => {
+          if (!Number.isFinite(msg.timestamp)) return;
+
+          initialPeerTimestamp = peerTimestamp = msg.timestamp;
+          setPeerCapabilities(msg.payload);
           setStatus(Status.ENCRYPTED);
 
           if (isHost) return;
 
-          return await publish(XR_PREFIX, capabilitiesMessage());
+          await publish(XR_PREFIX, initialCapabilities);
         },
       )
       .with(
-        { msg: { type: "capabilities" }, status: Status.ENCRYPTED, isResuming: true },
-        ({ msg: { payload: messagePayload, timestamp } }) => {
-          if (!Number.isFinite(timestamp) || Date.now() - timestamp > RESUME_CAPABILITIES_MAX_AGE_MS) {
-            log("Ignoring capabilities with an invalid or too old timestamp");
+        { msg: { type: "capabilities" }, status: Status.ENCRYPTED },
+        async ({ msg: { payload, timestamp } }) => {
+          if (timestamp <= peerTimestamp) {
+            if (!isHost && timestamp === initialPeerTimestamp && timestamp === peerTimestamp) await publish(XR_PREFIX, initialCapabilities);
 
             return;
           }
 
-          setPeerCapabilities(peerCapabilities.get() ?? messagePayload);
+          if (!Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > RESUME_CAPABILITIES_MAX_AGE_MS) return;
 
+          peerTimestamp = timestamp;
+          setPeerCapabilities(payload);
           emitter.emit("capabilities");
         },
       )
-      .with(
-        { msg: { type: "capabilities" }, status: Status.ENCRYPTED, isHost: false },
-        async () => await publish(XR_PREFIX, capabilitiesMessage()),
-      )
-      .with({ msg: { type: "data" }, status: Status.ENCRYPTED }, async () => {
-        emitter.emit("message", message.payload as object);
+      .with({ msg: { type: "data" }, status: Status.ENCRYPTED }, ({ msg }) => {
+        if (msg.timestamp >= peerTimestamp) emitter.emit("message", msg.payload);
       })
       .otherwise(() => {
         log("Ignoring encrypted frame", message.type, "in status", status.get());
@@ -266,15 +269,20 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     }
   };
 
-  const resume = (linking: Scope) => {
-    isResuming = true;
+  const announceCapabilities = (linking: Scope) => {
+    const message = capabilitiesMessage();
+    const announce = async (retries: number) => {
+      try {
+        await publish(XR_PREFIX, message);
+      }
+      catch (error) {
+        log("failed to announce capabilities", error);
+      }
 
-    if (isHost) return;
+      if (retries > 0) linking.timeout(2000 * 2 ** (4 - retries) + Math.random() * 400, () => void announce(retries - 1));
+    };
 
-    const retry = linking.child();
-
-    retry.listen(emitter, "capabilities", () => void retry.close());
-    retry.repeat(HANDSHAKE_RESEND_INTERVAL_MS, () => publish(XR_PREFIX, capabilitiesMessage()));
+    void announce(4);
   };
 
   const setup = async () => {
@@ -291,6 +299,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
 
     if (hooks.peerKey) {
       setStatus(Status.ENCRYPTED);
+
       return;
     }
 
@@ -305,8 +314,7 @@ export const createSignalingLayer: CreateSignalingLayerFunction = channel => asy
     setup,
     teardown: () => scope.close(),
     send: (message: object) => publish(XR_PREFIX, { type: "data", payload: message, timestamp: Date.now() }),
-    sendCapabilities: () => publish(XR_PREFIX, capabilitiesMessage()),
-    resume,
+    announceCapabilities,
     status,
     peer,
     peerCapabilities,

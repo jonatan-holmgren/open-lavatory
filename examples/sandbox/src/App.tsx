@@ -82,7 +82,7 @@ const App = () => {
   }, [session]);
 
   const canStartSession = status === "standby";
-  const connectionParameters = session?.getParameters();
+  const connectionParameters = session?.getHandshakeParameters();
   const connectionUrl = connectionParameters
     ? encodeConnectionURL(connectionParameters)
     : undefined;

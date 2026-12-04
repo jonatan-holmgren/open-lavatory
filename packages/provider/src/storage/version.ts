@@ -93,7 +93,7 @@ const fail = (message: string): never => {
 const asObject = (v: unknown, label: string): JsonObject =>
   (isObject(v) ? v : fail(`${label} must be an object`));
 
-const asBool = (v: unknown, label: string): boolean =>
+const isStoredFlagEnabled = (v: unknown, label: string): boolean =>
   (typeof v === "boolean" ? v : fail(`${label} must be a boolean`));
 
 const asString = (v: unknown, label: string): string =>
@@ -152,10 +152,9 @@ export const serializeProviderStorage = ({ sessions, ...settings }: ProviderStor
   sessions: sessions && writeSessions(sessions),
 });
 
+const themeSchema = z.enum(["light", "dark", "system"]);
 const asTheme = (v: unknown): UserThemePreference =>
-  (v === "light" || v === "dark" || v === "system"
-    ? v
-    : fail("theme must be \"light\", \"dark\", or \"system\""));
+  themeSchema.safeParse(v).data ?? fail("theme must be \"light\", \"dark\", or \"system\"");
 
 const asStringArray = (v: unknown, label: string): string[] => {
   if (!Array.isArray(v) || v.some(x => typeof x !== "string")) {
@@ -166,8 +165,8 @@ const asStringArray = (v: unknown, label: string): string[] => {
 };
 
 const readCore = (o: JsonObject) => ({
-  retainHistory: asBool(o.retainHistory, "retainHistory"),
-  autoReconnect: asBool(o.autoReconnect, "autoReconnect"),
+  retainHistory: isStoredFlagEnabled(o.retainHistory, "retainHistory"),
+  autoReconnect: isStoredFlagEnabled(o.autoReconnect, "autoReconnect"),
 });
 
 const readSignalingV0 = (v: unknown): SignalingSettingsV0 => {
@@ -182,7 +181,7 @@ const readSignalingV1 = (v: unknown): SignalingSettingsV1 => {
   const s: Partial<Record<string, string>> = {};
 
   for (const protocol of SIGNALING_PROTOCOLS) {
-    if (protocol in servers) {
+    if (Object.hasOwn(servers, protocol)) {
       s[protocol] = asString(servers[protocol], `signaling.s.${protocol}`);
     }
   }

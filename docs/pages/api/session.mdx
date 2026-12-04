@@ -75,26 +75,3 @@ const peerInfo = session.peerInfo.get();
 
 The transport array passed to `createSession`/`connectSession` doubles as your preference list.
 During the handshake both peers exchange their supported transports and the first entry in the dApp's list that the wallet also supports is used — see [transport selection](/api/handshake#transport-selection).
-
-## Resuming a session
-
-A connected session automatically attempts to recover from a transport failure.
-The same session returns to `LINKING`, then to `CONNECTED` if recovery succeeds. Existing listeners keep working.
-
-Use `session.getParameters()` to build a URL with `encodeConnectionURL`. The snapshot includes your local key pair, which the URL encoder omits. Once the transport opens, the snapshot also contains a `pairing` with everything needed to resume the session.
-Save it where your platform keeps secrets, with the transport's configuration in `transport.s`.
-To resume, pass it to `createSession` with a transport of that `transport.p`, configured as it was.
-
-```typescript
-const { pairing } = session.getParameters();
-
-if (pairing) {
-  // `iceServers` is what the session's WebRTC transport was created with
-  const saved = { ...pairing, transport: { ...pairing.transport, s: { iceServers } } };
-
-  // Later, with `saved` read back from storage:
-  const resumed = await createSession(saved, [webrtc(saved.transport.s)], onMessage);
-
-  await resumed.connect();
-}
-```

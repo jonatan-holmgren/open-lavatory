@@ -6,4 +6,4 @@
 "@openlv/connector": minor
 ---
 
-Add session resumption: `createSession` resumes from `session.getConnectionParameters()` on its saved transport, and `config.resume` saves and resumes the pairing in the connector with its STUN and TURN configuration
+Resume a saved pairing with `createSession` using `session.getHandshakeParameters().pairing` and the saved transport configuration. Provider Auto reconnect controls saved-pairing Resume. Enable `restart: true` on both peers to recover a failed transport inside the live session over reachable signaling.

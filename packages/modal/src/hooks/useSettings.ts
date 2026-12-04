@@ -17,44 +17,40 @@ export const useSettings = () => {
   // through one leaves the others showing the value it replaced.
   onCleanup(provider.storage.settings.subscribe(setLocalSettings));
 
-  const setSettings = (newSettings: ProviderStorage) => {
-    provider.storage.setSettings(newSettings);
+  const setSettings = (update: Partial<ProviderStorage>) => {
+    provider.storage.setSettings({ ...provider.storage.getSettings(), ...update });
   };
 
   const setLanguage = (language: LanguageTag) => {
-    setSettings({ ...settings(), language });
+    setSettings({ language });
   };
 
   const setThemeMode = (themeMode: UserThemePreference) => {
-    setSettings({ ...settings(), theme: themeMode });
+    setSettings({ theme: themeMode });
   };
 
   const setSignalingProtocol = (p: SignalingProtocol) => {
-    setSettings({ ...settings(), signaling: { p, s: settings()?.signaling?.s ?? {} } });
+    setSettings({ signaling: { p, s: provider.storage.getSettings().signaling?.s ?? {} } });
   };
 
   const setSignalingOptions = (options: { url: string; }) => {
-    const p = settings()?.signaling?.p;
+    const signaling = provider.storage.getSettings().signaling;
 
-    if (!p) return;
-
-    const s = settings()?.signaling?.s ?? {};
-
-    setSettings({ ...settings(), signaling: { p, s: { ...s, [p]: options.url } } });
+    if (signaling) setSettings({ signaling: { ...signaling, s: { ...signaling.s, [signaling.p]: options.url } } });
   };
 
   const setTransportOptions = (webrtc: WebRTCSettings) => {
-    const p = settings()?.transport?.p ?? "webrtc";
+    const p = provider.storage.getSettings().transport?.p ?? "webrtc";
 
-    setSettings({ ...settings(), transport: { p, s: { webrtc } } });
+    setSettings({ transport: { p, s: { webrtc } } });
   };
 
-  const setRetainSessionHistory = (retain: boolean) => {
-    setSettings({ ...settings(), retainHistory: retain });
+  const setRetainSessionHistory = (shouldRetain: boolean) => {
+    setSettings({ retainHistory: shouldRetain });
   };
 
-  const setAutoReconnect = (autoReconnect: boolean) => {
-    setSettings({ ...settings(), autoReconnect });
+  const setAutoReconnect = (shouldReconnect: boolean) => {
+    setSettings({ autoReconnect: shouldReconnect });
   };
 
   return {

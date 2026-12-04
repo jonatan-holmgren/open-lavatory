@@ -46,6 +46,8 @@ export type OpenLVProviderConfig = {
   };
   /** Default for Auto reconnect. A saved user setting takes precedence. */
   resume?: boolean;
+  /** Automatically replace an interrupted live transport. */
+  restart?: boolean;
 };
 
 export type OpenLVProviderParameters = {
@@ -154,7 +156,7 @@ export const createProvider = (
   };
 
   const revokeSavedPairing = (sessionId: string | undefined) => {
-    const settings = store.settings.get();
+    const settings = store.getSettings();
 
     if (sessionId !== undefined && settings.sessions?.sessionId === sessionId) {
       store.setSettings({ ...settings, sessions: undefined });
@@ -164,7 +166,7 @@ export const createProvider = (
   const activeSessionId = () => {
     const pending = starting.get();
 
-    return session.get()?.getParameters().sessionId
+    return session.get()?.getHandshakeParameters().sessionId
       ?? (pending && "peerKey" in pending ? pending.sessionId : undefined);
   };
 
@@ -196,7 +198,7 @@ export const createProvider = (
     const transportOptions = resumed
       ? resumed.transport.s
       : (iceServers.length > 0 ? { iceServers } : config?.transport?.s?.webrtc ?? {});
-    const previousPairing = resumed ?? store.settings.get().sessions;
+    const previousPairing = resumed ?? store.getSettings().sessions;
 
     try {
       if (resumed && resumed.h !== await hashPublicKey(resumed.keyPair.publicKey) && resumed.h !== await hashPublicKey(resumed.peerKey)) {
@@ -209,7 +211,7 @@ export const createProvider = (
         own,
         [webrtc(transportOptions)],
         async message => await onMessage(message, own),
-        { info: config?.info },
+        { info: config?.info, restart: config?.restart },
       );
 
       void starting.until(value => value !== own)
@@ -241,13 +243,15 @@ export const createProvider = (
 
       if (starting.get() !== own) throw new Error("Session start was replaced");
 
-      const { pairing } = next.getParameters();
+      const { pairing } = next.getHandshakeParameters();
 
       if (pairing) {
         const saved = { ...pairing, transport: { p: pairing.transport.p, s: transportOptions } };
         let lastAutoReconnect: boolean | undefined;
 
-        lifetime.add(store.settings.subscribe((settings) => {
+        lifetime.add(store.settings.subscribe(() => {
+          const settings = store.getSettings();
+
           if (starting.get() !== own || settings.autoReconnect === lastAutoReconnect) return;
 
           lastAutoReconnect = settings.autoReconnect;
@@ -339,13 +343,13 @@ export const createProvider = (
 
     if (request.method === "wallet_revokePermissions") {
       const isActive = starting.get() !== undefined;
-      const revoked = isActive ? activeSessionId() : store.settings.get().sessions?.sessionId;
+      const revoked = isActive ? activeSessionId() : store.getSettings().sessions?.sessionId;
 
       if (!isActive) revokeSavedPairing(revoked);
 
       await closeSession();
 
-      if (revoked && store.settings.get().sessions?.sessionId === revoked) throw new Error("The saved pairing could not be deleted");
+      if (revoked && store.getSettings().sessions?.sessionId === revoked) throw new Error("The saved pairing could not be deleted");
 
       return;
     }

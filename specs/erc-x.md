@@ -275,15 +275,13 @@ Peers MAY persist session state locally to support later resumption.
 Persisted state SHOULD include `sessionURI`, `sessionKeys`, `peerKey`, `revision`, and transport configuration.
 When a session resumes it uses the saved `sessionKeys` and only peer public-key encrypted frames.
 
-The advertising peer MAY attempt a resume when it loads, or when the transport is interrupted.
-The joining peer resumes on explicit user intent, and MAY also resume if transport is interrupted.
+Resume creates a session from saved pairing data using the original signaling infrastructure.
+Restart is opt-in and replaces a failed transport within a live session. It does not run after an explicit close.
 
-A resuming peer connects to the prior used signaling infrastructure.
-The joining peer sends `capabilities` at a 2 second interval until acknowledgement.
-A resuming peer ignores a `capabilities` whose `timestamp` is more than 60 seconds older than its own clock.
-The advertising peer answers with `capabilities`, and both peers collect their offer info.
-Both peers share `offer`s and `answer` until a new transport is in place or a timeout is reached.
-Once a new transport is opened any late-arriving or remaining `capabilities`, `offer`, or `answer` requests are discarded.
+Either peer can initiate recovery by sending fresh `capabilities` using the existing peer keys.
+The joining peer prepares its transport before announcing capabilities. The advertising peer sends the offer after receiving the joining peer's capabilities.
+Peers ignore recovery announcements outside the 60-second clock window and treat repeated timestamps as one announcement.
+Recovery sends at most five capabilities frames per peer and ends when the transport connects or the 45-second deadline expires.
 
 Requests that were open during transport failure fail locally and are not re-sent after resumed transport.
 

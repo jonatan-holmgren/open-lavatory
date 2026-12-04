@@ -60,67 +60,63 @@ export const openlv = ({
       wagmiConfig.emitter.emit("change", { chainId: Number(chainId) });
     };
 
-    const connect = async (
-      { withCapabilities = false, isReconnecting = false },
-    ) => {
-      log("connect");
-
-      const isConnected = provider.status.get() === ProviderStatus.CONNECTED;
-
-      if (!isConnected && isReconnecting) {
-        if (!provider.storage.settings.get().autoReconnect) throw new Error("Auto reconnect is disabled");
-
-        const saved = provider.storage.settings.get().sessions;
-
-        if (!saved) throw new Error("No saved session to resume");
-
-        await provider.createSession(saved);
-      }
-      else if (!isConnected) {
-        const modal = await getTriggerModal();
-
-        const modalDismissed = new Promise<void>((resolve) => {
-          modal?.({ theme, provider, onClose: () => resolve() });
-        });
-
-        const connectionCompleted = provider.status.until(
-          providerStatus => providerStatus === ProviderStatus.CONNECTED,
-        );
-
-        await Promise.race([modalDismissed, connectionCompleted]);
-
-        if (
-          !provider.session.get()
-          || provider.status.get() !== ProviderStatus.CONNECTED
-        ) {
-          await provider.closeSession();
-
-          throw new UserRejectedRequestError(new Error("User closed modal"));
-        }
-      }
-
-      const accounts = await provider.getAccounts();
-
-      const chainIdHex = await provider.request({ method: "eth_chainId" });
-      const chainId = Number.parseInt(chainIdHex as string, 16);
-
-      log("completing connect() call with chainId", chainId);
-
-      return {
-        accounts: (withCapabilities
-          ? accounts.map(account => ({
-              address: account,
-              capabilities: {},
-            }))
-          : accounts) as never,
-        chainId,
-        provider,
-      };
-    };
-
     return {
       ...openlvDetails,
-      connect,
+      async connect({ withCapabilities = false, isReconnecting = false } = {}) {
+        log("connect");
+
+        const isConnected = provider.status.get() === ProviderStatus.CONNECTED;
+
+        if (!isConnected && isReconnecting) {
+          const { autoReconnect, sessions } = provider.storage.getSettings();
+
+          if (!autoReconnect) throw new Error("Auto reconnect is disabled");
+
+          if (!sessions) throw new Error("No saved session to resume");
+
+          await provider.createSession(sessions);
+        }
+        else if (!isConnected) {
+          const modal = await getTriggerModal();
+
+          const modalDismissed = new Promise<void>((resolve) => {
+            modal?.({ theme, provider, onClose: () => resolve() });
+          });
+
+          const connectionCompleted = provider.status.until(
+            providerStatus => providerStatus === ProviderStatus.CONNECTED,
+          );
+
+          await Promise.race([modalDismissed, connectionCompleted]);
+
+          if (
+            !provider.session.get()
+            || provider.status.get() !== ProviderStatus.CONNECTED
+          ) {
+            await provider.closeSession();
+
+            throw new UserRejectedRequestError(new Error("User closed modal"));
+          }
+        }
+
+        const accounts = await provider.getAccounts();
+
+        const chainIdHex = await provider.request({ method: "eth_chainId" });
+        const chainId = Number.parseInt(chainIdHex as string, 16);
+
+        log("completing connect() call with chainId", chainId);
+
+        return {
+          accounts: (withCapabilities
+            ? accounts.map(account => ({
+                address: account,
+                capabilities: {},
+              }))
+            : accounts) as never,
+          chainId,
+          provider,
+        };
+      },
       async disconnect() {
         log("disconnect");
         await onDisconnect();
@@ -138,7 +134,7 @@ export const openlv = ({
       async isAuthorized() {
         log("isAuthorized");
 
-        const settings = provider.storage.settings.get();
+        const settings = provider.storage.getSettings();
 
         if (settings.sessions && settings.autoReconnect) return true;
 
